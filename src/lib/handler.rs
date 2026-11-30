@@ -72,6 +72,78 @@ pub fn get_staged_deployment_id() -> Option<String> {
     }
 }
 
+/// Returns whether the booted deployment is the default (first in boot order).
+/// Returns an error if the deployment manager is unknown or its status can't be read.
+pub fn is_booted_default() -> Result<bool> {
+    match detect_os_deployment() {
+        Some("bootc") => is_booted_default_bootc(),
+        Some("rpm-ostree") => is_booted_default_rpm_ostree(),
+        _ => bail!("Cannot determine deployment order: not a bootc or rpm-ostree system"),
+    }
+}
+
+/// bootc sets `status.rollbackQueued` when the rollback deployment sorts ahead of
+/// the booted one, i.e. the booted deployment is not the default.
+fn is_booted_default_bootc() -> Result<bool> {
+    let output = Command::new("bootc")
+        .args(["status", "--json"])
+        .output()
+        .context("Failed to execute 'bootc status --json'")?;
+    if !output.status.success() {
+        bail!(
+            "'bootc status --json' failed with status: {}",
+            output.status
+        );
+    }
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .context("Failed to parse JSON from 'bootc status --json'")?;
+    parse_bootc_booted_is_default(&json)
+}
+
+fn parse_bootc_booted_is_default(json: &Value) -> Result<bool> {
+    let status = json
+        .get("status")
+        .ok_or_else(|| anyhow!("'bootc status --json' has no 'status' field"))?;
+    if status.get("booted").is_none_or(Value::is_null) {
+        bail!("'bootc status --json' reports no booted deployment");
+    }
+    let rollback_queued = status
+        .get("rollbackQueued")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| anyhow!("'bootc status --json' has no boolean 'rollbackQueued' field"))?;
+    Ok(!rollback_queued)
+}
+
+/// rpm-ostree lists deployments in boot order; a staged deployment, if any, is
+/// listed first but is not bootable until finalized, so it is skipped.
+fn is_booted_default_rpm_ostree() -> Result<bool> {
+    let output = Command::new("rpm-ostree")
+        .args(["status", "--json"])
+        .output()
+        .context("Failed to execute 'rpm-ostree status --json'")?;
+    if !output.status.success() {
+        bail!(
+            "'rpm-ostree status --json' failed with status: {}",
+            output.status
+        );
+    }
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .context("Failed to parse JSON from 'rpm-ostree status --json'")?;
+    parse_rpm_ostree_booted_is_default(&json)
+}
+
+fn parse_rpm_ostree_booted_is_default(json: &Value) -> Result<bool> {
+    let is_true = |d: &Value, key: &str| d.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let default = json
+        .get("deployments")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("'rpm-ostree status --json' has no 'deployments' array"))?
+        .iter()
+        .find(|d| !is_true(d, "staged"))
+        .ok_or_else(|| anyhow!("'rpm-ostree status --json' lists no bootable deployment"))?;
+    Ok(is_true(default, "booted"))
+}
+
 fn get_bootc_deployment_id(key: &str) -> Option<String> {
     let mut args = vec!["status", "--json"];
     if key == "booted" {
@@ -190,4 +262,26 @@ pub fn handle_rollback(mode: RollbackMode) -> Result<()> {
 pub fn handle_motd(state: &str) -> Result<()> {
     std::fs::write("/etc/motd.d/boot-status", format!("{state}.").as_bytes())
         .map_err(|err| anyhow!("Error writing motd: {}", err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_bootc_booted_is_default, parse_rpm_ostree_booted_is_default};
+    use serde_json::json;
+
+    #[test]
+    fn bootc_booted_is_default_unless_rollback_queued() {
+        let status = |queued| json!({"status": {"booted": {}, "rollbackQueued": queued}});
+        assert!(parse_bootc_booted_is_default(&status(false)).unwrap());
+        assert!(!parse_bootc_booted_is_default(&status(true)).unwrap());
+    }
+
+    #[test]
+    fn rpm_ostree_checks_first_bootable_deployment() {
+        let status = |d| json!({ "deployments": d });
+        let booted_second = status(json!([{"booted": false}, {"booted": true}]));
+        let staged_first = status(json!([{"staged": true}, {"booted": true}]));
+        assert!(!parse_rpm_ostree_booted_is_default(&booted_second).unwrap());
+        assert!(parse_rpm_ostree_booted_is_default(&staged_first).unwrap());
+    }
 }

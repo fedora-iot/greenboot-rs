@@ -9,7 +9,9 @@ use greenboot::{
     set_boot_counter, set_boot_status, set_fallback, set_next_deployment_id, unset_boot_counter,
     unset_fallback, unset_next_deployment_id, unset_rollback_trigger,
 };
-use greenboot::{detect_os_deployment, get_booted_deployment_id, get_staged_deployment_id};
+use greenboot::{
+    detect_os_deployment, get_booted_deployment_id, get_staged_deployment_id, is_booted_default,
+};
 use greenboot::{is_boot_rw, remount_boot_ro, remount_boot_rw};
 use std::{fs, process::Command, sync::OnceLock};
 
@@ -312,16 +314,31 @@ fn check_previous_rollback() -> Result<bool> {
     Ok(success)
 }
 
+/// Result of comparing the recorded `greenboot_next_deployment_id`
+/// against the booted deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackCheck {
+    /// No trigger set, IDs match, or the state couldn't be determined.
+    NoFallback,
+    /// Mismatch, but the booted deployment is the default: the staged
+    /// update was never finalized.
+    StaleTrigger,
+    /// Mismatch and the booted deployment is not the default: GRUB fell
+    /// back to the previous deployment.
+    RealFallback,
+}
+
 /// Detect GRUB-level kernel fallback by comparing the stored next_deployment_id
-/// against the currently booted deployment. A mismatch means GRUB fell back to
-/// the previous deployment (e.g. due to kernel panic on the new one).
-fn detect_grub_fallback() -> bool {
+/// against the currently booted deployment. A mismatch is only a real fallback
+/// when the booted deployment is not the default; if it is the default, the
+/// staged update was never finalized and the trigger is stale.
+fn detect_grub_fallback() -> FallbackCheck {
     let expected_id = match get_next_deployment_id() {
         Ok(Some(id)) => id,
-        Ok(None) => return false,
+        Ok(None) => return FallbackCheck::NoFallback,
         Err(e) => {
             log::error!("{e}");
-            return false;
+            return FallbackCheck::NoFallback;
         }
     };
 
@@ -329,18 +346,42 @@ fn detect_grub_fallback() -> bool {
         Some(id) => id,
         None => {
             log::warn!("Could not determine booted deployment ID, skipping fallback detection");
-            return false;
+            return FallbackCheck::NoFallback;
         }
     };
 
-    if booted_id != expected_id {
-        log::warn!(
-            "GRUB kernel fallback detected: expected deployment {expected_id}, booted {booted_id}"
-        );
-        return true;
+    classify_fallback(&expected_id, &booted_id, is_booted_default)
+}
+
+/// Decide between no fallback, a stale trigger and a real fallback.
+/// `booted_is_default` is only called when the IDs differ.
+fn classify_fallback(
+    expected_id: &str,
+    booted_id: &str,
+    booted_is_default: impl FnOnce() -> Result<bool>,
+) -> FallbackCheck {
+    if booted_id == expected_id {
+        return FallbackCheck::NoFallback;
     }
 
-    false
+    match booted_is_default() {
+        Ok(true) => {
+            log::warn!(
+                "Trigger set for deployment {expected_id} but booted {booted_id} is the default deployment; update was never finalized"
+            );
+            FallbackCheck::StaleTrigger
+        }
+        Ok(false) => {
+            log::warn!(
+                "GRUB kernel fallback detected: expected deployment {expected_id}, booted {booted_id}"
+            );
+            FallbackCheck::RealFallback
+        }
+        Err(e) => {
+            log::warn!("Cannot determine deployment order ({e}); skipping fallback handling");
+            FallbackCheck::NoFallback
+        }
+    }
 }
 
 /// Generate appropriate MOTD message with optional fallback prefix
@@ -379,14 +420,16 @@ fn health_check() -> Result<()> {
             GrubFallback,
             PreviousRollback,
             NormalBoot,
+            StaleTrigger,
         }
 
-        let boot_state = if detect_grub_fallback() {
-            BootState::GrubFallback
-        } else if check_previous_rollback().unwrap_or(false) {
-            BootState::PreviousRollback
-        } else {
-            BootState::NormalBoot
+        let boot_state = match detect_grub_fallback() {
+            FallbackCheck::RealFallback => BootState::GrubFallback,
+            FallbackCheck::StaleTrigger => BootState::StaleTrigger,
+            FallbackCheck::NoFallback if check_previous_rollback().unwrap_or(false) => {
+                BootState::PreviousRollback
+            }
+            FallbackCheck::NoFallback => BootState::NormalBoot,
         };
 
         match boot_state {
@@ -430,6 +473,14 @@ fn health_check() -> Result<()> {
                         log::error!("Failed to unset GRUB fallback: {e}")
                     });
                 }
+            }
+            BootState::StaleTrigger => {
+                log::info!("Update was never finalized; clearing stale rollback trigger");
+                with_boot_rw(|| {
+                    unset_next_deployment_id()?;
+                    unset_fallback()
+                })
+                .unwrap_or_else(|e| log::error!("Failed to clear stale grub vars: {e}"));
             }
         }
     }
@@ -613,7 +664,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GreenbootConfig, strip_bash_comment};
+    use super::{FallbackCheck, GreenbootConfig, classify_fallback, strip_bash_comment};
     use std::fs;
     use tempfile::NamedTempFile;
 
@@ -788,5 +839,29 @@ GREENBOOT_MAX_BOOT_ATTEMPTS=5
         let empty = read_config("DISABLED_HEALTHCHECKS=()\n");
         assert_eq!(empty.max_reboot, 3);
         assert!(empty.disabled_healthchecks.is_empty());
+    }
+
+    #[test]
+    fn matching_ids_are_not_a_fallback_and_skip_order_check() {
+        let result = classify_fallback("abc", "abc", || panic!("order check must not run"));
+        assert_eq!(result, FallbackCheck::NoFallback);
+    }
+
+    #[test]
+    fn mismatch_on_default_deployment_is_stale_trigger() {
+        let result = classify_fallback("new", "old", || Ok(true));
+        assert_eq!(result, FallbackCheck::StaleTrigger);
+    }
+
+    #[test]
+    fn mismatch_on_non_default_deployment_is_real_fallback() {
+        let result = classify_fallback("new", "old", || Ok(false));
+        assert_eq!(result, FallbackCheck::RealFallback);
+    }
+
+    #[test]
+    fn unknown_deployment_order_does_nothing() {
+        let result = classify_fallback("new", "old", || anyhow::bail!("bootc status failed"));
+        assert_eq!(result, FallbackCheck::NoFallback);
     }
 }
