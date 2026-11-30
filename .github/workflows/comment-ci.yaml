@@ -12,6 +12,11 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ github.event.issue.pull_request &&
             (endsWith(github.event.comment.body, '/test')) }}
+    permissions:
+      # only this job comments on the PR when the commenter is not
+      # allowed to trigger the tests; everything else stays read-only
+      contents: read
+      pull-requests: write
     steps:
       - name: Get information for pull request
         uses: octokit/request-action@dad4362715b7fb2ddedf9772c8670824af564f0d # v2.4.0
@@ -33,6 +38,27 @@ jobs:
         run: |
           echo "User '${{ github.event.sender.login }}' has permission '${{ fromJson(steps.user_permission.outputs.data).permission }}' allowed values: 'admin', 'write'"
           echo "allowed_user=true" >> $GITHUB_OUTPUT
+      - name: Check if user lacks permissions
+        if: ${{ !contains('admin write', fromJson(steps.user_permission.outputs.data).permission) }}
+        id: check_deny_perm
+        run: |
+          echo "User '${{ github.event.sender.login }}' has permission '${{ fromJson(steps.user_permission.outputs.data).permission }}'; allowed values: 'admin', 'write'"
+          echo "denied_user=true" >> $GITHUB_OUTPUT
+      - name: Comment why the tests were not triggered
+        if: steps.check_deny_perm.outputs.denied_user == 'true'
+        run: |
+          maintainers="$(gh api "repos/${{ github.repository }}/collaborators?permission=admin" --jq '.[].login')"
+          maintainers="$maintainers $(gh api "repos/${{ github.repository }}/collaborators?permission=push" --jq '.[].login')"
+          # mention a random sample of maintainers instead of pinging
+          # everyone with access on every denied /test comment
+          contacts="$(echo $maintainers | tr ' ' '\n' | grep -v '^$' | sort -u | shuf -n 3 | sed 's/^/@/' | tr '\n' ' ')"
+          gh pr comment "${{ github.event.issue.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "Hi @${{ github.event.sender.login }}, the CI tests were not triggered because your comment did not come from a user with \`admin\` or \`write\` permission on this repository.
+
+          The \`/test\` comment requires \`admin\` or \`write\` access. Please contact one of the repository maintainers (${contacts}) and ask them to comment \`/test\` on this PR to trigger the tests."
+        env:
+          GH_TOKEN: ${{ github.token }}
 
     outputs:
       allowed_user: ${{ steps.check_user_perm.outputs.allowed_user }}
