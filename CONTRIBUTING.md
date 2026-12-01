@@ -47,24 +47,34 @@ Some pre-existing tests (grub, mount, install-path) need root and a real
 failure set on unmodified `main` — your change is clean if it adds passing
 tests and no new failures.
 
-**2. Full VM tests on your own machine (needs libvirt + podman + ~40 GB
-disk):**
+**2. Full VM tests on your own machine (root on a libvirt + podman host,
+~40 GB disk):**
+
+Run as root — the test drives libvirt, rootful podman storage and
+`/var/lib/libvirt/images`, and reconfigures firewalld and the libvirt
+`integration` network. Use a disposable machine or VM; it changes host
+state.
 
 ```bash
 # RPMs are built from your checkout at test time; make rpm builds from
-# HEAD, so commit your changes first (git stash also works).
+# HEAD, so commit the changes you want tested first.
 # --feeling-safe is required because provision how:local runs the test
 # directly on your machine (it manages its own libvirt VMs).
 tmt --feeling-safe run plans --name /local
-# or directly:
-tests/greenboot-bootc-qcow2.sh
+# or directly, from the tests/ directory:
+(cd tests && ./greenboot-bootc-qcow2.sh)
 ```
 
 With no other configuration, the script builds greenboot RPMs from the
 source tree and runs a local container registry on the libvirt test
-network, so it never talks to quay.io or Copr. The Fedora test cases use
-only public base images. (CI sets QUAY_USERNAME, which selects quay.io
-there; force a behavior with GREENBOOT_REGISTRY=quay|local.)
+network, so no Copr project or registry account is needed. Base images
+are pulled anonymously from public registries (quay.io). (CI sets
+QUAY_USERNAME, which selects an authenticated quay.io push there; force
+a behavior with GREENBOOT_REGISTRY=quay|local.)
+
+Note: the account-free path is currently implemented for the
+`bootc-qcow2` scenario only. The other VM scenarios still require a PR
+(or a Copr project) until they are migrated.
 
 To reuse RPMs you already built, or point at another source, set one of
 `GREENBOOT_RPMS_DIR`, `GREENBOOT_PACKAGES_URL`, or `GREENBOOT_COPR_PROJECT`
@@ -75,12 +85,14 @@ To reuse RPMs you already built, or point at another source, set one of
 
 ```bash
 testing-farm request \
-  --git-url <your-fork> --ref <your-branch> \
-  --plan /greenboot-test/bootc-qcow2
+  --git-url <your-fork> --git-ref <your-branch> \
+  --plan /greenboot-test/bootc-qcow2 \
+  --compose Fedora-44
 ```
 
 The farm machine clones your branch and follows the same local-build path;
-`GREENBOOT_REGISTRY=local` avoids the quay push there too.
+no quay push happens there either (QUAY_USERNAME unset selects the local
+registry).
 
 **4. CI on a pull request:** open the PR and comment `/test` — Packit
 builds Copr RPMs for the PR and Testing Farm runs the full matrix

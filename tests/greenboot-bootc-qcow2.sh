@@ -51,7 +51,8 @@ CONSOLE_LOG=/tmp/vm-console.log
 COPR_CHROOT=""
 PR_NUM="${PR_NUMBER:-0}"
 
-# RPM acquisition mode (first match wins):
+# RPM acquisition mode (first match wins, resolved after the distro case
+# below so RHEL composes can contribute a URL):
 #   1. GREENBOOT_PACKAGES_URL set, or DOWNLOAD_NODE + COMPOSE_ID (RHEL
 #      composes) -> download greenboot RPMs from that directory URL
 #   2. GREENBOOT_RPMS_DIR set -> copy locally built RPMs (make rpm) from
@@ -86,20 +87,11 @@ if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
 else
     GREENBOOT_IMAGE="quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}"
 fi
-if [[ -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" && -z "${GREENBOOT_PACKAGES_URL}" ]]; then
-    USE_COMPOSE_RPMS=true
-fi
+# Registry push options (local registry is plain HTTP)
 if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
     PODMAN_PUSH_OPTS="--tls-verify=false"
 else
     PODMAN_PUSH_OPTS=""
-fi
-if [[ -n "${GREENBOOT_PACKAGES_URL}" ]]; then
-    USE_COMPOSE_RPMS=true
-elif [[ -z "${GREENBOOT_RPMS_DIR}" && -z "${GREENBOOT_COPR_PROJECT}" && "${PR_NUM}" == "0" ]]; then
-    GREENBOOT_BUILD_RPMS=true
-elif [[ -z "${GREENBOOT_RPMS_DIR}" && -z "${GREENBOOT_COPR_PROJECT}" ]]; then
-    GREENBOOT_COPR_PROJECT="packit/fedora-iot-greenboot-rs-${PR_NUM}"
 fi
 
 case "${ID}-${VERSION_ID}" in
@@ -138,7 +130,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-8.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-8.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -152,7 +144,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-9.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -166,7 +158,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-2.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-2.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -180,7 +172,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-3.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-3.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -189,6 +181,20 @@ case "${ID}-${VERSION_ID}" in
         echo "unsupported distro: ${ID}-${VERSION_ID}"
         exit 1;;
 esac
+
+# Resolve the RPM source now that the distro case has had its chance to
+# contribute a compose URL. First match wins and the modes are mutually
+# exclusive: an explicit URL never triggers a source build, and a Copr
+# project or RPM directory never wins over a URL.
+if [[ -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+    USE_COMPOSE_RPMS=true
+elif [[ -z "${GREENBOOT_RPMS_DIR}" && -z "${GREENBOOT_COPR_PROJECT}" ]]; then
+    if [[ "${PR_NUM}" != "0" ]]; then
+        GREENBOOT_COPR_PROJECT="packit/fedora-iot-greenboot-rs-${PR_NUM}"
+    else
+        GREENBOOT_BUILD_RPMS=true
+    fi
+fi
 
 # Colorful output.
 function greenprint {
@@ -361,6 +367,14 @@ if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
     podman rm -f ${GREENBOOT_REGISTRY_CONTAINER} >/dev/null 2>&1 || true
     podman run -d --name ${GREENBOOT_REGISTRY_CONTAINER} \
         -p 192.168.100.1:5000:5000 docker.io/library/registry:2
+    # Remove the registry no matter how the run ends (failure, assertion,
+    # interruption), not only on the success path. The trap preserves the
+    # original exit status.
+    stop_local_registry() {
+        greenprint "Stopping local registry"
+        podman rm -f ${GREENBOOT_REGISTRY_CONTAINER} >/dev/null 2>&1 || true
+    }
+    trap stop_local_registry EXIT
 fi
 tee Containerfile > /dev/null << EOF
 FROM ${BASE_IMAGE_URL}
@@ -685,9 +699,4 @@ ansible-playbook -v -i ${TEMPDIR}/inventory -e @"${TEMPDIR}/extra_vars.json" gre
 
 # Test result checking
 check_result
-
-if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
-    greenprint "Stopping local registry"
-    podman rm -f ${GREENBOOT_REGISTRY_CONTAINER} >/dev/null 2>&1 || true
-fi
 exit 0
