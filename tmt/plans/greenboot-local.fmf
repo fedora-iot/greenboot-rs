@@ -1,0 +1,18 @@
+/local:
+  summary: Greenboot VM test run on the local machine (no Testing Farm)
+  description: >
+    Same tests as the farm plans, but provisioned on the machine running
+    tmt. The test script manages its own libvirt VMs, so this only needs a
+    libvirt-capable machine with podman; RPMs are built from the checkout
+    at test time and a local registry is used when QUAY_USERNAME is unset.
+    Select a different scenario with `-e TEST_CASE=...` (ostree-commit,
+    fedora-iot-raw, ...).
+  environment:
+    TEST_CASE: bootc-qcow2
+  discover:
+    how: fmf
+    test: greenboot-test
+  execute:
+    how: tmt
+  provision:
+    how: local
