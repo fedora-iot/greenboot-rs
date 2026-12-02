@@ -291,6 +291,10 @@ fi
 greenprint "Building bootc container with greenboot installed"
 podman login quay.io -u ${QUAY_USERNAME} -p ${QUAY_PASSWORD}
 podman login registry.stage.redhat.io -u ${STAGE_REDHAT_IO_USERNAME} -p ${STAGE_REDHAT_IO_TOKEN}
+
+# A Quay robot signs in as namespace+robot and pushes under namespace.
+TEST_IMAGE="quay.io/${QUAY_USERNAME%%+*}/greenboot-bootc:${TEST_UUID}"
+
 tee Containerfile > /dev/null << EOF
 FROM ${BASE_IMAGE_URL}
 EOF
@@ -385,7 +389,7 @@ fi
 greenprint "Building container (retrying until Copr build is available)"
 build_success=false
 for attempt in $(seq 1 10); do
-    if podman build --retry=5 --retry-delay=10s -t quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} -f Containerfile .; then
+    if podman build --retry=5 --retry-delay=10s -t "${TEST_IMAGE}" -f Containerfile .; then
         build_success=true
         break
     fi
@@ -399,7 +403,7 @@ if [ "$build_success" = false ]; then
 fi
 
 greenprint "Pushing bootc container to quay.io"
-podman push quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+podman push "${TEST_IMAGE}"
 
 ###########################################################
 ##
@@ -418,7 +422,7 @@ podman run \
     -v /dev:/dev \
     -v /var/lib/containers:/var/lib/containers \
     -v $(pwd)/output:/output \
-    quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} \
+    "${TEST_IMAGE}" \
     bootc install to-disk \
         --via-loopback \
         --generic-image \
@@ -463,7 +467,7 @@ podman run \
     --config /config.json \
     --rootfs xfs \
     --use-librepo=true \
-    quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+    "${TEST_IMAGE}"
 fi
 
 ###########################################################
@@ -530,12 +534,12 @@ check_result
 ###########################################################
 greenprint "Building upgrade container"
 tee Containerfile > /dev/null << EOF
-FROM quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+FROM ${TEST_IMAGE}
 RUN dnf install -y https://kite-webhook-prod.s3.amazonaws.com/greenboot-failing-unit-1.0-1.el8.noarch.rpm
 EOF
-podman build  --retry=5 --retry-delay=10s -t quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} -f Containerfile .
+podman build --retry=5 --retry-delay=10s -t "${TEST_IMAGE}" -f Containerfile .
 greenprint "Pushing upgrade container to quay.io"
-podman push quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+podman push "${TEST_IMAGE}"
 
 ###########################################################
 ##
