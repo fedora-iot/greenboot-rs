@@ -3,7 +3,7 @@ TARGETDIR ?= target
 SRCDIR ?= .
 VENDOR ?= false
 VERSION = $(shell grep -oP '^Version:\s+\K\S+' greenboot-rs.spec)
-COMMIT = $(shell (cd "$(SRCDIR)" && git rev-parse --short HEAD))
+COMMIT = $(shell (cd "$(SRCDIR)" && git rev-parse --short HEAD 2>/dev/null) || echo notgit)
 TIMESTAMP = $(shell date +%Y%m%d%H%M%S)
 PLATFORMS = $(shell (echo {x86_64,aarch64,powerpc64le,s390x}-unknown-linux-gnu))
 
@@ -12,7 +12,8 @@ LLVM_PROFDATA ?= /usr/bin/llvm-profdata
 COVERAGE_OUTPUT_DIR ?= tests/coverage
 COVERAGE_MIN = 75
 export PATH := $(HOME)/.cargo/bin:$(PATH)
-GREENBOOT_RUST_DEPENDENCIES = rust-anyhow+default-devel \
+GREENBOOT_RUST_DEPENDENCIES = cargo-rpm-macros \
+				rust-anyhow+default-devel \
 				rust-clap+derive-devel \
 				rust-clap+default-devel \
 				rust-config+default-devel \
@@ -82,7 +83,11 @@ RPM_VENDOR_TARBALL=rpmbuild/SOURCES/greenboot-rs-$(VERSION)-vendor-patched.tar.x
 $(RPM_TARBALL): $(VENDOR_TARBALL)
 	mkdir -p $(CURDIR)/rpmbuild/SOURCES
 	# Create tarball with directory name matching spec file expectations: greenboot-rs-<version>/
-	git archive --prefix=greenboot-rs-$(VERSION)/ --format=tar.gz HEAD > $(RPM_TARBALL)
+	if (cd "$(SRCDIR)" && git rev-parse --is-inside-work-tree >/dev/null 2>&1); then \
+		git -C "$(SRCDIR)" archive --prefix=greenboot-rs-$(VERSION)/ --format=tar.gz HEAD > $(RPM_TARBALL); \
+	else \
+		tar -C "$(SRCDIR)" -czf $(RPM_TARBALL) --exclude=./rpmbuild --exclude=./target --exclude=./.git --transform 's,^\.,greenboot-rs-$(VERSION),' .; \
+	fi
 	mv $(VENDOR_TARBALL) $(RPM_VENDOR_TARBALL);
 
 .PHONY: build

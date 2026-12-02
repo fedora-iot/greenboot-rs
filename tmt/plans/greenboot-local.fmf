@@ -1,0 +1,19 @@
+/local:
+  summary: Greenboot VM test run on the local machine (no Testing Farm)
+  description: >
+    Same tests as the farm plans, but provisioned on the machine running
+    tmt. The test script manages its own libvirt VMs, so this only needs a
+    libvirt-capable machine with podman, run as root; RPMs are built from
+    the checkout at test time and a local registry is used when
+    QUAY_USERNAME is unset. Currently only the bootc-qcow2 scenario has
+    the account-free RPM path; other TEST_CASE values still need a PR or
+    Copr project until they are migrated.
+  environment:
+    TEST_CASE: bootc-qcow2
+  discover:
+    how: fmf
+    test: greenboot-test
+  execute:
+    how: tmt
+  provision:
+    how: local

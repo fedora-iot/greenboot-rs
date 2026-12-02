@@ -51,14 +51,48 @@ CONSOLE_LOG=/tmp/vm-console.log
 COPR_CHROOT=""
 PR_NUM="${PR_NUMBER:-0}"
 
-# RPM acquisition mode:
-#   If DOWNLOAD_NODE and COMPOSE_ID are both set -> download from compose
-#   Otherwise -> install greenboot from Copr (default)
+# RPM acquisition mode (first match wins, resolved after the distro case
+# below so RHEL composes can contribute a URL):
+#   1. GREENBOOT_PACKAGES_URL set, or DOWNLOAD_NODE + COMPOSE_ID (RHEL
+#      composes) -> download greenboot RPMs from that directory URL
+#   2. GREENBOOT_RPMS_DIR set -> copy locally built RPMs (make rpm) from
+#      that path; local runs only, the path must exist on the test machine
+#   3. GREENBOOT_COPR_PROJECT set -> install from that Copr project, e.g.
+#      your own namespace after `copr-cli build` of a local built SRPM
+#   4. PR_NUMBER set (CI) -> Packit's per-PR Copr
+#   5. Otherwise -> build the RPMs from the checked-out source at test
+#      time (make rpm), so a local clone can run the full VM tests with
+#      no PR, no Copr and no external RPM source
 USE_COMPOSE_RPMS=false
-if [[ -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
-    USE_COMPOSE_RPMS=true
+GREENBOOT_PACKAGES_URL="${GREENBOOT_PACKAGES_URL:-}"
+GREENBOOT_RPMS_DIR="${GREENBOOT_RPMS_DIR:-}"
+GREENBOOT_COPR_PROJECT="${GREENBOOT_COPR_PROJECT:-}"
+GREENBOOT_BUILD_RPMS=false
+
+# Registry that holds the test container images. With QUAY_USERNAME set
+# (CI): quay.io. Otherwise: a throwaway registry on the libvirt integration
+# network (192.168.100.1:5000), so a bare local clone runs with no registry
+# account at all. Override with GREENBOOT_REGISTRY=quay|local.
+GREENBOOT_REGISTRY="${GREENBOOT_REGISTRY:-}"
+if [[ -z "${GREENBOOT_REGISTRY}" ]]; then
+    if [[ -n "${QUAY_USERNAME:-}" ]]; then
+        GREENBOOT_REGISTRY=quay
+    else
+        GREENBOOT_REGISTRY=local
+    fi
 fi
-GREENBOOT_PACKAGES_URL=""
+GREENBOOT_REGISTRY_CONTAINER=greenboot-test-registry
+if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
+    GREENBOOT_IMAGE="192.168.100.1:5000/greenboot-bootc:${TEST_UUID}"
+else
+    GREENBOOT_IMAGE="quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}"
+fi
+# Registry push options (local registry is plain HTTP)
+if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
+    PODMAN_PUSH_OPTS="--tls-verify=false"
+else
+    PODMAN_PUSH_OPTS=""
+fi
 
 case "${ID}-${VERSION_ID}" in
     "fedora-44")
@@ -96,7 +130,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-8.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-8.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -110,7 +144,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-9.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -124,7 +158,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-2.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-2.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -138,7 +172,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-3.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-3.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ -z "${GREENBOOT_PACKAGES_URL}" && -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -147,6 +181,20 @@ case "${ID}-${VERSION_ID}" in
         echo "unsupported distro: ${ID}-${VERSION_ID}"
         exit 1;;
 esac
+
+# Resolve the RPM source now that the distro case has had its chance to
+# contribute a compose URL. First match wins and the modes are mutually
+# exclusive: an explicit URL never triggers a source build, and a Copr
+# project or RPM directory never wins over a URL.
+if [[ -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+    USE_COMPOSE_RPMS=true
+elif [[ -z "${GREENBOOT_RPMS_DIR}" && -z "${GREENBOOT_COPR_PROJECT}" ]]; then
+    if [[ "${PR_NUM}" != "0" ]]; then
+        GREENBOOT_COPR_PROJECT="packit/fedora-iot-greenboot-rs-${PR_NUM}"
+    else
+        GREENBOOT_BUILD_RPMS=true
+    fi
+fi
 
 # Colorful output.
 function greenprint {
@@ -275,12 +323,31 @@ greenprint "Copying test assets"
 ## Optionally download greenboot rpm packages from compose
 ##
 ###########################################################
+if [[ "${GREENBOOT_BUILD_RPMS}" == true ]]; then
+    # Build the RPMs from the source tree under test. `make rpm` builds
+    # from HEAD (git archive), so commit or stash local edits first; the
+    # Fedora path installs the Rust build dependencies via dnf.
+    repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+    greenprint "Building greenboot RPMs from ${repo_root} (HEAD)"
+    if ! command -v make >/dev/null 2>&1 || ! command -v rpmbuild >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+        # the standard package list assumes RPMs come pre-built; the
+        # vendor step also needs the Rust toolchain (cargo)
+        sudo dnf install -y make rpm-build cargo
+    fi
+    make -C "${repo_root}" rpm
+    GREENBOOT_RPMS_DIR="${repo_root}/rpmbuild/RPMS/${ARCH}"
+fi
+
 if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
     greenprint "Downloading greenboot RPMs from compose"
     rm -f greenboot-*.rpm
     # source: tests/common/download-compose-rpms.sh
     source "$(dirname "${BASH_SOURCE[0]}")/common/download-compose-rpms.sh"
     download_compose_rpms "${GREENBOOT_PACKAGES_URL}" "."
+elif [[ -n "${GREENBOOT_RPMS_DIR}" ]]; then
+    greenprint "Using greenboot RPMs from ${GREENBOOT_RPMS_DIR}"
+    rm -f greenboot-*.rpm
+    cp "${GREENBOOT_RPMS_DIR}"/greenboot-*.rpm .
 fi
 
 ###########################################################
@@ -289,8 +356,26 @@ fi
 ##
 ###########################################################
 greenprint "Building bootc container with greenboot installed"
-podman login quay.io -u ${QUAY_USERNAME} -p ${QUAY_PASSWORD}
-podman login registry.stage.redhat.io -u ${STAGE_REDHAT_IO_USERNAME} -p ${STAGE_REDHAT_IO_TOKEN}
+if [[ "${GREENBOOT_REGISTRY}" != "local" ]]; then
+    podman login quay.io -u ${QUAY_USERNAME} -p ${QUAY_PASSWORD}
+fi
+if [[ "${BASE_IMAGE_URL}" == registry.stage.redhat.io* ]]; then
+    podman login registry.stage.redhat.io -u ${STAGE_REDHAT_IO_USERNAME} -p ${STAGE_REDHAT_IO_TOKEN}
+fi
+if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
+    greenprint "Starting local registry on the integration network"
+    podman rm -f ${GREENBOOT_REGISTRY_CONTAINER} >/dev/null 2>&1 || true
+    podman run -d --name ${GREENBOOT_REGISTRY_CONTAINER} \
+        -p 192.168.100.1:5000:5000 docker.io/library/registry:2
+    # Remove the registry no matter how the run ends (failure, assertion,
+    # interruption), not only on the success path. The trap preserves the
+    # original exit status.
+    stop_local_registry() {
+        greenprint "Stopping local registry"
+        podman rm -f ${GREENBOOT_REGISTRY_CONTAINER} >/dev/null 2>&1 || true
+    }
+    trap stop_local_registry EXIT
+fi
 tee Containerfile > /dev/null << EOF
 FROM ${BASE_IMAGE_URL}
 EOF
@@ -330,9 +415,9 @@ esac
 # just the just-enabled Copr repo so there is only one candidate regardless
 # of what other repos offer (see commit eb7d75c, which fixed the same class
 # of bug for the ostree/osbuild-composer flow).
-GREENBOOT_COPR_REPO_ID="copr:copr.fedorainfracloud.org:packit:fedora-iot-greenboot-rs-${PR_NUM}"
+GREENBOOT_COPR_REPO_ID="copr:copr.fedorainfracloud.org:$(echo "${GREENBOOT_COPR_PROJECT}" | tr '/' ':')"
 
-if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+if [[ ( "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ) || -n "${GREENBOOT_RPMS_DIR}" ]]; then
     tee -a Containerfile > /dev/null << EOF
 COPY greenboot-*.rpm /tmp/
 RUN dnf install -y /tmp/greenboot-*.rpm && \
@@ -342,7 +427,7 @@ EOF
 else
     tee -a Containerfile > /dev/null << EOF
 RUN (dnf install -y 'dnf5-command(copr)' || dnf install -y 'dnf-command(copr)') && \
-    dnf copr enable -y packit/fedora-iot-greenboot-rs-${PR_NUM} ${COPR_CHROOT} && \
+    dnf copr enable -y ${GREENBOOT_COPR_PROJECT} ${COPR_CHROOT} && \
     dnf clean metadata && \
     dnf download --disablerepo='*' --enablerepo='${GREENBOOT_COPR_REPO_ID}' --arch "${ARCH}" --destdir /tmp/copr-rpms greenboot greenboot-default-health-checks && \
     dnf install -y /tmp/copr-rpms/*.rpm && \
@@ -382,10 +467,20 @@ RUN mkdir -p /home/${EDGE_USER}/.ssh && \
 EOF
 fi
 
+if [[ "${GREENBOOT_REGISTRY}" == "local" ]]; then
+    # Let the VM pull its upgrades from the test's local (plain HTTP)
+    # registry on the integration network.
+    tee -a Containerfile > /dev/null << 'EOF'
+RUN mkdir -p /etc/containers/registries.conf.d && \
+    printf '[[registry]]\nlocation = "192.168.100.1:5000"\ninsecure = true\n' \
+      > /etc/containers/registries.conf.d/99-greenboot-test-registry.conf
+EOF
+fi
+
 greenprint "Building container (retrying until Copr build is available)"
 build_success=false
 for attempt in $(seq 1 10); do
-    if podman build --retry=5 --retry-delay=10s -t quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} -f Containerfile .; then
+    if podman build --retry=5 --retry-delay=10s -t ${GREENBOOT_IMAGE} -f Containerfile .; then
         build_success=true
         break
     fi
@@ -399,7 +494,7 @@ if [ "$build_success" = false ]; then
 fi
 
 greenprint "Pushing bootc container to quay.io"
-podman push quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+podman push ${PODMAN_PUSH_OPTS} ${GREENBOOT_IMAGE}
 
 ###########################################################
 ##
@@ -418,7 +513,7 @@ podman run \
     -v /dev:/dev \
     -v /var/lib/containers:/var/lib/containers \
     -v $(pwd)/output:/output \
-    quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} \
+    ${GREENBOOT_IMAGE} \
     bootc install to-disk \
         --via-loopback \
         --generic-image \
@@ -463,7 +558,7 @@ podman run \
     --config /config.json \
     --rootfs xfs \
     --use-librepo=true \
-    quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+    ${GREENBOOT_IMAGE}
 fi
 
 ###########################################################
@@ -530,12 +625,12 @@ check_result
 ###########################################################
 greenprint "Building upgrade container"
 tee Containerfile > /dev/null << EOF
-FROM quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+FROM ${GREENBOOT_IMAGE}
 RUN dnf install -y https://kite-webhook-prod.s3.amazonaws.com/greenboot-failing-unit-1.0-1.el8.noarch.rpm
 EOF
-podman build  --retry=5 --retry-delay=10s -t quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} -f Containerfile .
+podman build  --retry=5 --retry-delay=10s -t ${GREENBOOT_IMAGE} -f Containerfile .
 greenprint "Pushing upgrade container to quay.io"
-podman push quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+podman push ${PODMAN_PUSH_OPTS} ${GREENBOOT_IMAGE}
 
 ###########################################################
 ##
