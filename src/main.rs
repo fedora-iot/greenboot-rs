@@ -9,7 +9,9 @@ use greenboot::{
     set_boot_counter, set_boot_status, set_fallback, set_next_deployment_id, unset_boot_counter,
     unset_fallback, unset_next_deployment_id, unset_rollback_trigger,
 };
-use greenboot::{detect_os_deployment, get_booted_deployment_id, get_staged_deployment_id};
+use greenboot::{
+    detect_os_deployment, get_booted_deployment_id, get_staged_deployment_id, is_booted_default,
+};
 use greenboot::{is_boot_rw, remount_boot_ro, remount_boot_rw};
 use std::{fs, process::Command, sync::OnceLock};
 
@@ -312,16 +314,30 @@ fn check_previous_rollback() -> Result<bool> {
     Ok(success)
 }
 
-/// Detect GRUB-level kernel fallback by comparing the stored next_deployment_id
-/// against the currently booted deployment. A mismatch means GRUB fell back to
-/// the previous deployment (e.g. due to kernel panic on the new one).
-fn detect_grub_fallback() -> bool {
+/// Boot state, decided before the healthchecks run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootState {
+    /// ID mismatch, booted deployment is not the default.
+    GrubFallback,
+    /// ID mismatch, booted deployment is the default (stale ID).
+    UnfinalizedUpdate,
+    /// Previous boot rolled back successfully.
+    PreviousRollback,
+    /// Fallback state couldn't be determined; leave grub vars untouched.
+    Unknown,
+    /// None of the above.
+    NormalBoot,
+}
+
+/// Compare the stored next_deployment_id with the booted deployment.
+/// Returns `None` if no ID is stored or it matches the booted deployment.
+fn detect_grub_fallback() -> Option<BootState> {
     let expected_id = match get_next_deployment_id() {
         Ok(Some(id)) => id,
-        Ok(None) => return false,
+        Ok(None) => return None,
         Err(e) => {
             log::error!("{e}");
-            return false;
+            return Some(BootState::Unknown);
         }
     };
 
@@ -329,18 +345,41 @@ fn detect_grub_fallback() -> bool {
         Some(id) => id,
         None => {
             log::warn!("Could not determine booted deployment ID, skipping fallback detection");
-            return false;
+            return Some(BootState::Unknown);
         }
     };
 
-    if booted_id != expected_id {
-        log::warn!(
-            "GRUB kernel fallback detected: expected deployment {expected_id}, booted {booted_id}"
-        );
-        return true;
+    classify_fallback(&expected_id, &booted_id, is_booted_default)
+}
+
+/// `booted_is_default` is only called when the IDs differ.
+fn classify_fallback(
+    expected_id: &str,
+    booted_id: &str,
+    booted_is_default: impl FnOnce() -> Result<bool>,
+) -> Option<BootState> {
+    if booted_id == expected_id {
+        return None;
     }
 
-    false
+    match booted_is_default() {
+        Ok(true) => {
+            log::warn!(
+                "Trigger set for deployment {expected_id} but booted {booted_id} is the default deployment; update was never finalized"
+            );
+            Some(BootState::UnfinalizedUpdate)
+        }
+        Ok(false) => {
+            log::warn!(
+                "GRUB kernel fallback detected: expected deployment {expected_id}, booted {booted_id}"
+            );
+            Some(BootState::GrubFallback)
+        }
+        Err(e) => {
+            log::warn!("Cannot determine deployment order ({e}); skipping fallback handling");
+            Some(BootState::Unknown)
+        }
+    }
 }
 
 /// Generate appropriate MOTD message with optional fallback prefix
@@ -373,21 +412,16 @@ fn health_check() -> Result<()> {
     }
 
     let mut previous_rollback = false;
+    let mut state_unknown = false;
 
     if !container_mode {
-        enum BootState {
-            GrubFallback,
-            PreviousRollback,
-            NormalBoot,
-        }
-
-        let boot_state = if detect_grub_fallback() {
-            BootState::GrubFallback
-        } else if check_previous_rollback().unwrap_or(false) {
-            BootState::PreviousRollback
-        } else {
-            BootState::NormalBoot
-        };
+        let boot_state = detect_grub_fallback().unwrap_or_else(|| {
+            if check_previous_rollback().unwrap_or(false) {
+                BootState::PreviousRollback
+            } else {
+                BootState::NormalBoot
+            }
+        });
 
         match boot_state {
             BootState::GrubFallback => {
@@ -431,6 +465,18 @@ fn health_check() -> Result<()> {
                     });
                 }
             }
+            BootState::Unknown => {
+                state_unknown = true;
+                log::warn!("Boot state unknown; leaving grub vars for the next boot to re-check");
+            }
+            BootState::UnfinalizedUpdate => {
+                log::info!("Update was never finalized; clearing stale rollback trigger");
+                with_boot_rw(|| {
+                    unset_next_deployment_id()?;
+                    unset_fallback()
+                })
+                .unwrap_or_else(|e| log::error!("Failed to clear stale grub vars: {e}"));
+            }
         }
     }
 
@@ -454,7 +500,9 @@ fn health_check() -> Result<()> {
             )?)
             .unwrap_or_else(|e| log::error!("cannot set motd: {e}"));
 
-            if !container_mode {
+            if state_unknown {
+                log::warn!("Boot state unknown; not marking boot as successful");
+            } else if !container_mode {
                 with_boot_rw(|| set_boot_status(true))?;
                 // Unset rollback triggers on successful health check
                 if get_next_deployment_id().unwrap_or(None).is_some() {
@@ -613,9 +661,41 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GreenbootConfig, strip_bash_comment};
+    use super::{
+        BootState, GreenbootConfig, classify_fallback, detect_grub_fallback, health_check,
+        strip_bash_comment,
+    };
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::path::Path;
+    use std::sync::Mutex;
     use tempfile::NamedTempFile;
+
+    /// Serializes the `PATH` edits made by `with_stubs`.
+    static PATH_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Runs `f` with stub executables (name, shell body) first on `PATH`.
+    fn with_stubs<T>(bins: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let _guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in bins {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut path = dir.path().as_os_str().to_owned();
+        path.push(":");
+        path.push(&original);
+        // SAFETY: PATH is only changed while PATH_LOCK is held.
+        unsafe { std::env::set_var("PATH", path) };
+        let result = catch_unwind(AssertUnwindSafe(f));
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PATH", original) };
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
 
     fn read_config(contents: &str) -> GreenbootConfig {
         let file = NamedTempFile::new().unwrap();
@@ -788,5 +868,103 @@ GREENBOOT_MAX_BOOT_ATTEMPTS=5
         let empty = read_config("DISABLED_HEALTHCHECKS=()\n");
         assert_eq!(empty.max_reboot, 3);
         assert!(empty.disabled_healthchecks.is_empty());
+    }
+
+    #[test]
+    fn matching_ids_are_not_a_fallback_and_skip_order_check() {
+        let result = classify_fallback("abc", "abc", || panic!("order check must not run"));
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn mismatch_on_default_deployment_is_unfinalized_update() {
+        let result = classify_fallback("new", "old", || Ok(true));
+        assert_eq!(result, Some(BootState::UnfinalizedUpdate));
+    }
+
+    #[test]
+    fn mismatch_on_non_default_deployment_is_real_fallback() {
+        let result = classify_fallback("new", "old", || Ok(false));
+        assert_eq!(result, Some(BootState::GrubFallback));
+    }
+
+    #[test]
+    fn unknown_deployment_order_is_unknown_state() {
+        let result = classify_fallback("new", "old", || anyhow::bail!("bootc status failed"));
+        assert_eq!(result, Some(BootState::Unknown));
+    }
+
+    #[test]
+    fn grub_fallback_detection() {
+        // No recorded deployment ID: nothing to compare.
+        with_stubs(&[("grub2-editenv", "printf ''")], || {
+            assert_eq!(detect_grub_fallback(), None);
+        });
+        // Unreadable grubenv: the state is unknown.
+        with_stubs(&[("grub2-editenv", "exit 1")], || {
+            assert_eq!(detect_grub_fallback(), Some(BootState::Unknown));
+        });
+
+        // The booted ID only resolves on an ostree host (`/run/ostree-booted`),
+        // which no stub can fake; elsewhere every case is Unknown.
+        let ostree = Path::new("/run/ostree-booted").exists();
+        for (recorded, rollback_queued, expected) in [
+            ("sha256:booted", false, None),
+            ("sha256:new", false, Some(BootState::UnfinalizedUpdate)),
+            ("sha256:new", true, Some(BootState::GrubFallback)),
+        ] {
+            let grub = format!("printf '%s\\n' 'greenboot_next_deployment_id={recorded}'");
+            let bootc = r#"printf '%s' '{"status":{"booted":{"image":{"imageDigest":"sha256:booted"}},"rollbackQueued":QUEUED}}'"#
+                .replace("QUEUED", &rollback_queued.to_string());
+            with_stubs(&[("grub2-editenv", &grub), ("bootc", &bootc)], || {
+                let expected = if ostree {
+                    expected
+                } else {
+                    Some(BootState::Unknown)
+                };
+                assert_eq!(
+                    detect_grub_fallback(),
+                    expected,
+                    "{recorded} {rollback_queued}"
+                );
+            });
+        }
+    }
+
+    /// Covers the boot-state handling up to the first motd write, which fails
+    /// for a non-root user and makes `health_check` return early.
+    #[test]
+    fn health_check_stops_when_the_motd_cannot_be_written() {
+        // As root the motd write succeeds and health_check would go on to run
+        // the real health checks and touch /boot, so skip.
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let euid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|ids| ids.split_whitespace().nth(1))
+            .unwrap();
+        if euid == "0" {
+            return;
+        }
+
+        // An armed fallback with no previous rollback hits NormalBoot; an
+        // empty grubenv with a rollback in the journal hits PreviousRollback.
+        for (listing, journal) in [
+            ("fallback=1", "printf ''"),
+            ("", "printf 'greenboot[1]: Rollback successful\\n'"),
+        ] {
+            let grub = format!("printf '%s\\n' '{listing}'");
+            let bins = [
+                ("grub2-editenv", grub.as_str()),
+                ("journalctl", journal),
+                // Safety nets: never remount or reboot for real.
+                ("mount", "exit 1"),
+                ("systemctl", "exit 0"),
+            ];
+            with_stubs(&bins, || {
+                let err = health_check().unwrap_err().to_string();
+                assert!(err.contains("Error writing motd"), "{listing:?}: {err}");
+            });
+        }
     }
 }
