@@ -143,6 +143,20 @@ case "${ID}-${VERSION_ID}" in
         fi
         set -x
         ;;
+    "rhel-10.4")
+        OS_VARIANT="rhel10-unknown"
+        BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.4"
+        BIB_URL="registry.stage.redhat.io/rhel10/bootc-image-builder:10.4"
+        BOOT_ARGS="uefi"
+        COPR_CHROOT="centos-stream-10-${ARCH}"
+        { set +x; } 2>/dev/null
+        sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-4.repo
+        sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-4.repo
+        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+            GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
+        fi
+        set -x
+        ;;
     *)
         echo "unsupported distro: ${ID}-${VERSION_ID}"
         exit 1;;
@@ -320,6 +334,11 @@ EOF
     "rhel-10.3")
         tee -a Containerfile > /dev/null << EOF
 COPY files/rhel-10-3.repo /etc/yum.repos.d/rhel-10-3.repo
+EOF
+        ;;
+    "rhel-10.4")
+        tee -a Containerfile > /dev/null << EOF
+COPY files/rhel-10-4.repo /etc/yum.repos.d/rhel-10-4.repo
 EOF
         ;;
 esac
