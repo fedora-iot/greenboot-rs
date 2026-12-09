@@ -23,8 +23,10 @@ updates:
     # Delay Dependabot version-update PRs so newly released versions have
     # time to show regressions before we pick them up. Cooldown never
     # applies to security updates, which still open immediately.
+    # Do not add semver-major-days here: github-actions supports only
+    # default-days, and the validator rejects the whole file otherwise.
+    # See https://github.com/dependabot/dependabot-core/issues/14628
     cooldown:
       default-days: 3
-      semver-major-days: 30
     reviewers:
     - "runcom"
