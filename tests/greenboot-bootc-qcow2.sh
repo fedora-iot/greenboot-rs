@@ -115,6 +115,20 @@ case "${ID}-${VERSION_ID}" in
         fi
         set -x
         ;;
+    "rhel-9.10")
+        OS_VARIANT="rhel9-unknown"
+        BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.10"
+        BIB_URL="registry.stage.redhat.io/rhel9/bootc-image-builder:9.10"
+        BOOT_ARGS="uefi"
+        COPR_CHROOT="centos-stream-9-${ARCH}"
+        { set +x; } 2>/dev/null
+        sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-10.repo
+        sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-10.repo
+        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+            GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
+        fi
+        set -x
+        ;;
     "rhel-10.2")
         OS_VARIANT="rhel10-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.2"
@@ -310,6 +324,11 @@ EOF
     "rhel-9.9")
         tee -a Containerfile > /dev/null << EOF
 COPY files/rhel-9-9.repo /etc/yum.repos.d/rhel-9-9.repo
+EOF
+        ;;
+    "rhel-9.10")
+        tee -a Containerfile > /dev/null << EOF
+COPY files/rhel-9-10.repo /etc/yum.repos.d/rhel-9-10.repo
 EOF
         ;;
     "rhel-10.2")
