@@ -152,6 +152,21 @@ case "${ID}-${VERSION_ID}" in
         sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-99.json > /dev/null
         set -x
         ;;
+    "rhel-9.10")
+        OSTREE_REF="rhel/9/${ARCH}/edge"
+        OS_VARIANT="rhel9-unknown"
+        { set +x; } 2>/dev/null
+        BOOT_LOCATION="http://${DOWNLOAD_NODE}/rhel-9/nightly/RHEL-9/latest-RHEL-9.10.0/compose/BaseOS/${ARCH}/os/"
+        COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
+        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+            GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
+        fi
+        GUEST_REPO_ID="rhel-9-10"
+        GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
+        GUEST_REPO_APPSTREAM_URL="${BOOT_LOCATION/BaseOS/AppStream}"
+        sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-10-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-910.json > /dev/null
+        set -x
+        ;;
     *)
         echo "unsupported distro: ${ID}-${VERSION_ID}"
         exit 1;;
