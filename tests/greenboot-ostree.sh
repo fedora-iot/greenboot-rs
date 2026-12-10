@@ -89,6 +89,24 @@ GREENBOOT_PACKAGES_URL=""
 # crash when running in compose-RPM mode without it set.
 PR_NUMBER="${PR_NUMBER:-}"
 
+# Transaction 0 (base OS) of an edge-commit depsolves only the distro
+# repositories from /etc/osbuild-composer/repositories/<distro>.json, so the
+# blueprint's unpinned greenboot requirement resolves to the stock build and
+# Transaction 1 (which does see the payload repos) can't upgrade it.
+# Append the Copr repo to the distro override so Transaction 0 can pick the
+# PR build itself.
+add_copr_repo_to_distro_override() {
+    local override_file=$1
+    local tmp
+    tmp=$(mktemp)
+    jq --arg url "${COPR_REPO_URL}" --arg arch "${ARCH}" \
+        '.[$arch] += [{name: "greenboot-copr", baseurl: $url, check_gpg: false, check_ssl: false}]' \
+        "$override_file" > "$tmp"
+    sudo cp "$tmp" "$override_file"
+    rm -f "$tmp"
+    greenprint "🔍 Appended greenboot Copr repo to distro override ${override_file}"
+}
+
 # Unlike Fedora IoT / CentOS Stream Edge, RHEL nightly composes don't ship any
 # enabled repos in the resulting ostree commit. Without a repo baked into the
 # guest, rpm-ostree has nothing to install layered packages from once booted
@@ -121,7 +139,10 @@ case "${ID}-${VERSION_ID}" in
         BOOT_ARGS="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
         BOOT_LOCATION="https://composes.stream.centos.org/production/latest-CentOS-Stream-9/compose/BaseOS/${ARCH}/os/"
         COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
-        sudo cp files/centos-stream-9.json /etc/osbuild-composer/repositories/centos-9.json;;
+        sudo cp files/centos-stream-9.json /etc/osbuild-composer/repositories/centos-9.json
+        if [[ "${USE_COMPOSE_RPMS}" == false ]]; then
+            add_copr_repo_to_distro_override /etc/osbuild-composer/repositories/centos-9.json
+        fi;;
     "rhel-9.8")
         OSTREE_REF="rhel/9/${ARCH}/edge"
         OS_VARIANT="rhel9-unknown"
@@ -135,6 +156,9 @@ case "${ID}-${VERSION_ID}" in
         GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
         GUEST_REPO_APPSTREAM_URL="${BOOT_LOCATION/BaseOS/AppStream}"
         sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-8-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-98.json > /dev/null
+        if [[ "${USE_COMPOSE_RPMS}" == false ]]; then
+            add_copr_repo_to_distro_override /etc/osbuild-composer/repositories/rhel-98.json
+        fi
         set -x
         ;;
     "rhel-9.9")
@@ -150,6 +174,9 @@ case "${ID}-${VERSION_ID}" in
         GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
         GUEST_REPO_APPSTREAM_URL="${BOOT_LOCATION/BaseOS/AppStream}"
         sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-99.json > /dev/null
+        if [[ "${USE_COMPOSE_RPMS}" == false ]]; then
+            add_copr_repo_to_distro_override /etc/osbuild-composer/repositories/rhel-99.json
+        fi
         set -x
         ;;
     *)
@@ -436,6 +463,9 @@ build_image() {
     greenprint "💬 Getting compose log and metadata"
     get_compose_log "$COMPOSE_ID"
     get_compose_metadata "$COMPOSE_ID"
+    # Stop the background journal watcher now so it can't hold the test's
+    # output open past an exit 1 (which hung tmt until the 90m timeout).
+    sudo pkill -P "${WORKER_JOURNAL_PID}" || true
 
     # Surface every greenboot-related line from the osbuild log so the test
     # output shows exactly which greenboot RPM the ostree commit was built
@@ -461,7 +491,7 @@ build_image() {
     fi
 
     # Stop watching the worker journal.
-    sudo pkill -P ${WORKER_JOURNAL_PID}
+    sudo pkill -P ${WORKER_JOURNAL_PID} || true
 }
 
 # Wait for the ssh server up to be.
