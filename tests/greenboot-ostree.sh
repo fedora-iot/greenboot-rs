@@ -437,6 +437,23 @@ build_image() {
     get_compose_log "$COMPOSE_ID"
     get_compose_metadata "$COMPOSE_ID"
 
+    # Surface every greenboot-related line from the osbuild log so the test
+    # output shows exactly which greenboot RPM the ostree commit was built
+    # with, and fail loudly if the expected Copr NEVR is absent.
+    if [[ -n "${GREENBOOT_EXPECTED_NVR}" ]]; then
+        greenprint "🔍 Verifying greenboot package installed by the compose"
+        grep -iE "greenboot" "${LOG_FILE}" | tee /tmp/compose-greenboot-log.txt || true
+        greenprint "🔍 greenboot-related lines from the osbuild worker journal"
+        sudo journalctl --no-pager -u "${WORKER_UNIT}" | grep -iE "greenboot" | tail -80 || true
+        if grep -qF "${GREENBOOT_EXPECTED_NVR}" /tmp/compose-greenboot-log.txt; then
+            greenprint "✅ compose log references expected greenboot build: ${GREENBOOT_EXPECTED_NVR}"
+        else
+            greenprint "❌ compose log does NOT reference expected greenboot build ${GREENBOOT_EXPECTED_NVR}"
+            greenprint "Check /tmp/compose-greenboot-log.txt above for what was installed instead"
+            exit 1
+        fi
+    fi
+
     # Did the compose finish with success?
     if [[ $COMPOSE_STATUS != FINISHED ]] && [[ $COMPOSE_STATUS != success ]]; then
         echo "Something went wrong with the compose. 😢"
@@ -635,6 +652,19 @@ if [[ $RESULTS != 1 ]]; then
     sudo tail -100 ${CONSOLE_LOG} 2>/dev/null || true
 fi
 check_result
+
+greenprint "🔍 Verifying greenboot version inside the VM before running the test"
+VM_GREENBOOT=$(ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}" "rpm -q greenboot greenboot-default-health-checks 2>&1 || true")
+echo "packages in VM:"
+echo "$VM_GREENBOOT"
+ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}" "rpm -q --qf '%{name} %{version}-%{release}\n' greenboot greenboot-default-health-checks"
+greenprint "🔍 greenboot-healthcheck.service as installed in the VM"
+ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}" "systemctl cat greenboot-healthcheck.service"
+if [[ -n "${GREENBOOT_EXPECTED_NVR}" ]] && ! grep -qF "${GREENBOOT_EXPECTED_NVR}" <<< "$VM_GREENBOOT"; then
+    greenprint "❌ greenboot in the VM does NOT match the expected build ${GREENBOOT_EXPECTED_NVR}"
+    exit 1
+fi
+greenprint "✅ greenboot in the VM matches the expected build ${GREENBOOT_EXPECTED_NVR}"
 
 greenprint "🛃 Copying binary and script files to edge vm"
 

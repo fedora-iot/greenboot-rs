@@ -1,0 +1,13 @@
+title = "greenboot-rs gitleaks config"
+
+# The ostree test blueprint embeds a public upstream test-fixture SHA-512
+# crypt hash for the throwaway test VM's admin user. It is not a live
+# credential; keep scanning everything else in the repo.
+[allowlist]
+description = "upstream test-fixture SHA-512 crypt hash for the throwaway test VM user"
+regexes = [
+  '''GRmb7S0p8vsYmXzH''',
+]
+paths = [
+  '''tests/greenboot-ostree\.sh''',
+]
