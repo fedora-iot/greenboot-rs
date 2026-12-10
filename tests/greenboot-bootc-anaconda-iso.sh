@@ -55,18 +55,21 @@ case "${ID}-${VERSION_ID}" in
         OS_VARIANT="fedora-unknown"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:44"
         INSTALLER_BASE_IMAGE_URL="quay.io/fedora/fedora-bootc:44"
+        XORRISO_PKG="xorrisofs"
         BOOT_ARGS="uefi"
         ;;
     "fedora-45")
         OS_VARIANT="fedora-unknown"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:45"
         INSTALLER_BASE_IMAGE_URL="quay.io/fedora/fedora-bootc:45"
+        XORRISO_PKG="xorrisofs"
         BOOT_ARGS="uefi"
         ;;
     "fedora-rawhide")
         OS_VARIANT="fedora-rawhide"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:rawhide"
         INSTALLER_BASE_IMAGE_URL="quay.io/fedora/fedora-bootc:rawhide"
+        XORRISO_PKG="xorrisofs"
         BOOT_ARGS="uefi"
         COPR_CHROOT="fedora-rawhide-${ARCH}"
         ;;
@@ -74,6 +77,7 @@ case "${ID}-${VERSION_ID}" in
         OS_VARIANT="centos-stream9"
         BASE_IMAGE_URL="quay.io/centos-bootc/centos-bootc:stream10"
         INSTALLER_BASE_IMAGE_URL="quay.io/centos-bootc/centos-bootc:stream10"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
         COPR_CHROOT="centos-stream-10-${ARCH}"
         ;;
@@ -81,6 +85,7 @@ case "${ID}-${VERSION_ID}" in
         OS_VARIANT="rhel9-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.8"
         INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.8"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-9-${ARCH}"
         { set +x; } 2>/dev/null
@@ -95,6 +100,7 @@ case "${ID}-${VERSION_ID}" in
         OS_VARIANT="rhel9-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.9"
         INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.9"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-9-${ARCH}"
         { set +x; } 2>/dev/null
@@ -109,6 +115,7 @@ case "${ID}-${VERSION_ID}" in
         OS_VARIANT="rhel10-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.2"
         INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.2"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-10-${ARCH}"
         { set +x; } 2>/dev/null
@@ -123,6 +130,7 @@ case "${ID}-${VERSION_ID}" in
         OS_VARIANT="rhel10-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.3"
         INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.3"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-10-${ARCH}"
         { set +x; } 2>/dev/null
@@ -427,7 +435,7 @@ FROM ${INSTALLER_BASE_IMAGE_URL}
 RUN cp /usr/share/dnf5/repos.d/*.repo /etc/yum.repos.d/ 2>/dev/null || true
 RUN dnf install -y anaconda anaconda-install-img-deps anaconda-dracut \
     dracut-config-generic dracut-network net-tools \
-    grub2-efi-x64-cdboot xorrisofs squashfs-tools jq
+    grub2-efi-x64-cdboot ${XORRISO_PKG} squashfs-tools jq
 RUN dnf clean all
 RUN mkdir -p /boot/efi && cp -ra /usr/lib/efi/*/*/EFI /boot/efi
 EOF
@@ -465,8 +473,8 @@ RUN echo "install:x:0:0:root:/root:/usr/libexec/anaconda/run-anaconda" >> /etc/p
     mv /etc/yum.repos.d /etc/anaconda.repos.d && \
     ln -s /lib/systemd/system/anaconda.target /etc/systemd/system/default.target && \
     rm -v /usr/lib/systemd/system-generators/systemd-gpt-auto-generator && \
-    rm /usr/lib/systemd/system/autovt@.service && \
-    ln -s /usr/lib/systemd/system/anaconda-shell@.service /usr/lib/systemd/system/autovt@.service && \
+    rm -f /usr/lib/systemd/system/autovt@.service && \
+    ln -sf /usr/lib/systemd/system/anaconda-shell@.service /usr/lib/systemd/system/autovt@.service && \
     mkdir -p /usr/lib/systemd/logind.conf.d && \
     printf "[Login]\nReserveVT=2\n" > /usr/lib/systemd/logind.conf.d/anaconda-shell.conf
 RUN kernel=$(kernel-install list --json pretty | jq -r '.[] | select(.has_kernel == true) | .version') && \
