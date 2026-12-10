@@ -570,8 +570,28 @@ sudo virt-install  --name="${TEST_UUID}-uefi"\
                    --graphics none \
                    --serial file,path=${CONSOLE_LOG} \
                    --noautoconsole \
-                   --wait=-1 \
                    --noreboot
+
+# With --noautoconsole and no --wait, virt-install returns as soon as the
+# domain starts. Wait for the install VM to power off (the kickstart ends
+# with poweroff), streaming the serial console so the log is in output.txt
+# even if we hit the tmt timeout.
+greenprint "Waiting for anaconda install to finish (streaming ${CONSOLE_LOG})"
+LAST_LINE=0
+for attempt in $(seq 1 110); do
+    if [[ "$(sudo virsh domstate "${TEST_UUID}-uefi")" == "shut off" ]]; then
+        echo "Install VM powered off after ~$((attempt * 30))s"
+        break
+    fi
+    sudo tail -n +$((LAST_LINE + 1)) "${CONSOLE_LOG}" 2>/dev/null || true
+    LAST_LINE=$(sudo wc -l < "${CONSOLE_LOG}" 2>/dev/null || echo "${LAST_LINE}")
+    sleep 30
+done
+sudo tail -60 "${CONSOLE_LOG}" 2>/dev/null || true
+if [[ "$(sudo virsh domstate "${TEST_UUID}-uefi")" != "shut off" ]]; then
+    echo "ERROR: install VM did not power off in time; last console output above" >&2
+    exit 1
+fi
 greenprint "Starting UEFI VM"
 sudo virsh start "${TEST_UUID}-uefi"
 
