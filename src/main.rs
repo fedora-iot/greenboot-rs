@@ -372,6 +372,23 @@ fn resolve_boot_state(
     }
 }
 
+/// Disarms GRUB fallback if it is armed. Logs the disarm and any failure so
+/// a silent no-op is observable in the journal.
+fn disarm_grub_fallback_if_armed() {
+    match get_fallback() {
+        Ok(true) => {
+            log::info!("Kernel booted successfully, disarming GRUB fallback before healthchecks");
+            with_boot_rw(unset_fallback).unwrap_or_else(|e: anyhow::Error| {
+                log::error!("Failed to unset GRUB fallback: {e}")
+            });
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::warn!("Could not read GRUB fallback state before healthchecks: {e}")
+        }
+    }
+}
+
 /// Boot state, decided before the healthchecks run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BootState {
@@ -505,6 +522,7 @@ fn health_check() -> Result<()> {
             }
             BootState::PreviousRollback => {
                 previous_rollback = true;
+                disarm_grub_fallback_if_armed();
                 match detect_os_deployment() {
                     Some(manager) => log::info!(
                         "FALLBACK BOOT DETECTED! Default {manager} deployment has been rolled back."
@@ -515,14 +533,7 @@ fn health_check() -> Result<()> {
                 }
             }
             BootState::NormalBoot => {
-                if get_fallback().unwrap_or(false) {
-                    log::info!(
-                        "Kernel booted successfully, disarming GRUB fallback before healthchecks"
-                    );
-                    with_boot_rw(unset_fallback).unwrap_or_else(|e: anyhow::Error| {
-                        log::error!("Failed to unset GRUB fallback: {e}")
-                    });
-                }
+                disarm_grub_fallback_if_armed();
             }
             BootState::Unknown => {
                 state_unknown = true;
@@ -572,14 +583,6 @@ fn health_check() -> Result<()> {
                 if get_rollback_trigger().unwrap_or(false) {
                     with_boot_rw(unset_rollback_trigger).unwrap_or_else(|e| {
                         log::error!("Failed to unset legacy rollback trigger: {e}")
-                    });
-                }
-                // Clean up any lingering GRUB fallback marker now that the boot is healthy
-                if get_fallback().unwrap_or(false) {
-                    with_boot_rw(unset_fallback).unwrap_or_else(|e| {
-                        log::error!(
-                            "Failed to unset GRUB fallback after successful health check: {e}"
-                        )
                     });
                 }
             }
@@ -640,6 +643,14 @@ fn health_check() -> Result<()> {
                             unset_next_deployment_id()?;
                             unset_rollback_trigger()
                         })?;
+                        // Leave a durable breadcrumb so the next boot can classify
+                        // itself as PreviousRollback even if its journal is lost
+                        // across the reboot boundary. The rollback boot disarms it
+                        // once its healthchecks pass.
+                        with_boot_rw(set_fallback).unwrap_or_else(|e| {
+                            log::error!("Failed to re-arm GRUB fallback after rollback: {e}")
+                        });
+                        log::info!("Re-armed GRUB fallback as rollback breadcrumb");
                         handle_reboot(true)?;
                     }
                     None => {
