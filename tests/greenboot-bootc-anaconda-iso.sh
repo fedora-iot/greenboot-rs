@@ -37,6 +37,13 @@ SSH_KEY_PUB=$(cat "${SSH_KEY}".pub)
 EDGE_USER=core
 EDGE_USER_PASSWORD=foobar
 CONSOLE_LOG=/tmp/vm-console.log
+# Preserve the VM serial console in the tmt data dir so farm artifacts
+# include it even when the run is killed by the test timeout.
+if [[ -n "${TMT_TEST_DATADIR:-}" ]]; then
+    cp_vm_console() { sudo cp "${CONSOLE_LOG}" "${TMT_TEST_DATADIR}/vm-console.log" 2>/dev/null || true; }
+    trap cp_vm_console EXIT
+    trap 'cp_vm_console; exit 143' TERM INT
+fi
 
 COPR_CHROOT=""
 PR_NUM="${PR_NUMBER:-0}"
@@ -489,6 +496,8 @@ EOF
 tee iso.yaml > /dev/null << EOF
 label: "${ISO_LABEL}"
 grub2:
+  default: "Install Greenboot (bootc)"
+  timeout: "5"
   entries:
     - name: "Install Greenboot (bootc)"
       linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text"
