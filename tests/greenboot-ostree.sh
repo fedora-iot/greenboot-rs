@@ -88,6 +88,7 @@ GREENBOOT_PACKAGES_URL=""
 # PR_NUMBER is only needed for the Copr path; default it so `set -u` doesn't
 # crash when running in compose-RPM mode without it set.
 PR_NUMBER="${PR_NUMBER:-}"
+DISTRO_OVERRIDE_ADDED=false
 
 # Transaction 0 (base OS) of an edge-commit depsolves only the distro
 # repositories from /etc/osbuild-composer/repositories/<distro>.json, so the
@@ -104,6 +105,7 @@ add_copr_repo_to_distro_override() {
         "$override_file" > "$tmp"
     sudo cp "$tmp" "$override_file"
     rm -f "$tmp"
+    DISTRO_OVERRIDE_ADDED=true
     greenprint "🔍 Appended greenboot Copr repo to distro override ${override_file}"
 }
 
@@ -251,6 +253,13 @@ url = "${COPR_REPO_URL}"
 check_gpg = false
 check_ssl = false
 EOF
+    copr_added=skipped
+    if [[ "${DISTRO_OVERRIDE_ADDED}" == true ]]; then
+        # The Copr repo is now a distro system source; the weldr API rejects
+        # 'sources add' for it ("is a system source, it cannot be changed"),
+        # which is exactly what we want: Transaction 0 resolves it directly.
+        greenprint "Copr repo already registered as distro override; skipping weldr source registration"
+    else
     copr_added=false
     for _ in $(seq 0 30); do
         if sudo composer-cli sources add /tmp/greenboot-copr.toml; then
@@ -260,6 +269,7 @@ EOF
         greenprint "Copr source not ready yet, retrying in 30s..."
         sleep 30
     done
+    fi
 
     if [ "$copr_added" = false ]; then
         echo "Failed to add Copr source after 30 attempts."
