@@ -329,22 +329,41 @@ fn check_previous_rollback() -> Result<PreviousJournal> {
     Ok(result)
 }
 
+/// Decide whether the grubenv fallback state is a rollback breadcrumb or a
+/// pending staged deployment. `ostree-finalize-staged` arms fallback=1 plus
+/// greenboot_next_deployment_id when a deployment is staged; `handle_rollback`
+/// re-arms fallback=1 with no next_deployment_id. Only the latter is a
+/// rollback breadcrumb.
+fn breadcrumb_indicators(
+    fallback: bool,
+    staged_pending: bool,
+    legacy_trigger: bool,
+    ostree_not_default: bool,
+) -> bool {
+    (fallback && !staged_pending) || legacy_trigger || ostree_not_default
+}
+
 /// Secondary fallback indicators, consulted when the previous boot journal
-/// cannot confirm (or rule out) a rollback. Never treats an unreadable
-/// journal as proof that no rollback occurred.
+/// cannot confirm (or rule out) a rollback. Never treats an unreadable or
+/// misresolved journal as proof that no rollback occurred.
 fn secondary_rollback_indicators() -> bool {
     let fallback = get_fallback().unwrap_or(false);
     let legacy_trigger = get_rollback_trigger().unwrap_or(false);
+    // A staged deployment carries fallback=1 plus greenboot_next_deployment_id;
+    // a missing/read-failed next_deployment_id means fallback is the breadcrumb.
+    let staged_pending = matches!(get_next_deployment_id(), Ok(Some(_)));
     // On rpm-ostree, a booted deployment that is not the default indicates
     // the system came up on the fallback deployment.
     let ostree_not_default = matches!(detect_os_deployment(), Some("rpm-ostree"))
         && matches!(is_booted_default(), Ok(false));
-    if fallback || legacy_trigger || ostree_not_default {
+    let breadcrumb =
+        breadcrumb_indicators(fallback, staged_pending, legacy_trigger, ostree_not_default);
+    if breadcrumb {
         log::info!(
-            "Secondary rollback indicators: grubenv fallback={fallback}, greenboot_rollback_trigger={legacy_trigger}, rpm-ostree booted not default={ostree_not_default}"
+            "Secondary rollback indicators: grubenv fallback={fallback}, staged deployment pending={staged_pending}, greenboot_rollback_trigger={legacy_trigger}, rpm-ostree booted not default={ostree_not_default}"
         );
     }
-    fallback || legacy_trigger || ostree_not_default
+    breadcrumb
 }
 
 /// Pure boot-state resolution, separated for unit testing.
@@ -358,11 +377,14 @@ fn resolve_boot_state(
     }
     match journal {
         PreviousJournal::RollbackConfirmed => BootState::PreviousRollback,
-        PreviousJournal::NoRollback => BootState::NormalBoot,
-        PreviousJournal::Unavailable => {
+        PreviousJournal::NoRollback | PreviousJournal::Unavailable => {
             if secondary_indicators {
+                let reason = match journal {
+                    PreviousJournal::Unavailable => "unavailable",
+                    _ => "readable but shows no rollback",
+                };
                 log::warn!(
-                    "Previous boot journal unavailable but fallback indicators are present; assuming a rollback occurred"
+                    "Previous boot journal {reason} but fallback indicators are present; assuming a rollback occurred"
                 );
                 BootState::PreviousRollback
             } else {
@@ -493,7 +515,9 @@ fn health_check() -> Result<()> {
         let boot_state = detect_grub_fallback().unwrap_or_else(|| {
             let journal = check_previous_rollback().unwrap_or(PreviousJournal::Unavailable);
             let secondary = match journal {
-                PreviousJournal::Unavailable => secondary_rollback_indicators(),
+                PreviousJournal::Unavailable | PreviousJournal::NoRollback => {
+                    secondary_rollback_indicators()
+                }
                 _ => false,
             };
             resolve_boot_state(None, journal, secondary)
@@ -740,8 +764,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BootState, GreenbootConfig, PreviousJournal, classify_fallback, classify_previous_journal,
-        detect_grub_fallback, health_check, resolve_boot_state, strip_bash_comment,
+        BootState, GreenbootConfig, PreviousJournal, breadcrumb_indicators, classify_fallback,
+        classify_previous_journal, detect_grub_fallback, health_check, resolve_boot_state,
+        strip_bash_comment,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1032,6 +1057,38 @@ GREENBOOT_MAX_BOOT_ATTEMPTS=5
             resolve_boot_state(None, journal, false),
             BootState::NormalBoot
         );
+    }
+
+    #[test]
+    fn no_rollback_journal_with_breadcrumb_resolves_to_rollback_handling() {
+        // Journal readable but shows no rollback (the verification boot's -1
+        // resolved to an earlier boot after a clock step), while grubenv still
+        // carries the fallback=1 breadcrumb the rollback path left. This must
+        // not degrade to NormalBoot.
+        let journal = classify_previous_journal(true, "", "greenboot[1]: health-check passed\n");
+        assert_eq!(journal, PreviousJournal::NoRollback);
+        assert_eq!(
+            resolve_boot_state(None, journal, true),
+            BootState::PreviousRollback
+        );
+        // Without indicators the readable journal is trusted as NormalBoot.
+        assert_eq!(
+            resolve_boot_state(None, journal, false),
+            BootState::NormalBoot
+        );
+    }
+
+    #[test]
+    fn breadcrumb_indicators_distinguish_staged_from_rollback() {
+        // fallback=1 with a staged deployment pending is not a rollback.
+        assert!(!breadcrumb_indicators(true, true, false, false));
+        // fallback=1 without a staged deployment is the rollback breadcrumb.
+        assert!(breadcrumb_indicators(true, false, false, false));
+        assert!(!breadcrumb_indicators(false, false, false, false));
+        // The legacy trigger and a not-default deployment arm indicators
+        // regardless of staging state.
+        assert!(breadcrumb_indicators(false, true, true, false));
+        assert!(breadcrumb_indicators(false, true, false, true));
     }
 
     #[test]
