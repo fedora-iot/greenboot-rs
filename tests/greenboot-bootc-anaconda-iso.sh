@@ -500,7 +500,7 @@ grub2:
   timeout: 5
   entries:
     - name: "Install Greenboot (bootc)"
-      linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text"
+      linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text selinux=0"
       initrd: "/images/pxeboot/initrd.img"
 EOF
 tee -a Containerfile.installer > /dev/null << EOF
