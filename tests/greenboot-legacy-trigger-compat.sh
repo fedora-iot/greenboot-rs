@@ -152,8 +152,8 @@ sudo tee /tmp/integration.xml > /dev/null << EOF
   <ip address='192.168.100.1' netmask='255.255.255.0'>
     <dhcp>
       <range start='192.168.100.2' end='192.168.100.254'/>
-      <host mac='34:49:22:B0:83:30' name='vm-1' ip='192.168.100.50'/>
-      <host mac='34:49:22:B0:83:31' name='vm-2' ip='192.168.100.60'/>
+      <host mac='34:49:22:b0:83:30' name='vm-1' ip='192.168.100.50'/>
+      <host mac='34:49:22:b0:83:31' name='vm-2' ip='192.168.100.60'/>
     </dhcp>
   </ip>
 </network>
@@ -242,7 +242,7 @@ sudo virt-install \
     --disk path="${LIBVIRT_IMAGE_PATH}",format=raw \
     --import \
     --os-variant="${OS_VARIANT}" \
-    --network network=integration,mac=34:49:22:B0:83:31 \
+    --network network=integration,mac=34:49:22:b0:83:31 \
     --graphics none \
     --serial file,path="${CONSOLE_LOG}" \
     --noautoconsole \

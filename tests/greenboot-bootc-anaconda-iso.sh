@@ -153,6 +153,24 @@ check_result () {
     fi
 }
 
+# Resolve the guest's IP dynamically: prefer virsh domifaddr (qemu-guest-agent
+# or lease snooping), fall back to the integration network DHCP lease table,
+# then to the static reservation. This avoids polling a stale hardcoded
+# address when dnsmasq hands out a dynamic lease instead.
+resolve_guest_ip() {
+    local domain="${1}"
+    local mac="${2:-34:49:22:b0:83:30}"
+    local ip=""
+
+    ip=$(sudo virsh domifaddr "${domain}" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1)
+
+    if [[ -z "${ip}" ]]; then
+        ip=$(sudo virsh net-dhcp-leases integration 2>/dev/null | grep -i "${mac}" | awk '{print $5}' | cut -d/ -f1 | head -n1)
+    fi
+
+    echo "${ip:-192.168.100.50}"
+}
+
 # Wait for the ssh server up to be.
 wait_for_ssh_up () {
     SSH_STATUS=$(sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" ${EDGE_USER}@"${1}" '/bin/bash -c "echo -n READY"')
@@ -227,9 +245,9 @@ sudo tee /tmp/integration.xml > /dev/null << EOF
   <ip address='192.168.100.1' netmask='255.255.255.0'>
     <dhcp>
       <range start='192.168.100.2' end='192.168.100.254'/>
-      <host mac='34:49:22:B0:83:30' name='vm-1' ip='192.168.100.50'/>
-      <host mac='34:49:22:B0:83:31' name='vm-2' ip='192.168.100.51'/>
-      <host mac='34:49:22:B0:83:32' name='vm-3' ip='192.168.100.52'/>
+      <host mac='34:49:22:b0:83:30' name='vm-1' ip='192.168.100.50'/>
+      <host mac='34:49:22:b0:83:31' name='vm-2' ip='192.168.100.51'/>
+      <host mac='34:49:22:b0:83:32' name='vm-3' ip='192.168.100.52'/>
     </dhcp>
   </ip>
   <dnsmasq:options>
@@ -454,7 +472,7 @@ sudo virt-install  --name="${TEST_UUID}-uefi"\
                    --disk path="${LIBVIRT_IMAGE_PATH_UEFI}",format=qcow2 \
                    --ram 8192 \
                    --vcpus 2 \
-                   --network network=integration,mac=34:49:22:B0:83:30 \
+                   --network network=integration,mac=34:49:22:b0:83:30 \
                    --os-type linux \
                    --os-variant ${OS_VARIANT} \
                    --location "/var/lib/libvirt/images/install.iso",kernel=images/pxeboot/vmlinuz,initrd=images/pxeboot/initrd.img \
@@ -472,6 +490,7 @@ sudo virsh start "${TEST_UUID}-uefi"
 # Check for ssh ready to go.
 greenprint "🛃 Checking for SSH is ready to go"
 for _ in $(seq 0 30); do
+    GUEST_ADDRESS="$(resolve_guest_ip "${TEST_UUID}-uefi")"
     RESULTS="$(wait_for_ssh_up $GUEST_ADDRESS)"
     if [[ $RESULTS == 1 ]]; then
         echo "SSH is ready now! 🥳"
@@ -489,7 +508,7 @@ if [[ $RESULTS != 1 ]]; then
     greenprint "Firewall zone for integration bridge:"
     sudo firewall-cmd --get-zone-of-interface=integration || true
     greenprint "Connectivity test:"
-    ping -c 2 -W 2 192.168.100.50 || true
+    ping -c 2 -W 2 "${GUEST_ADDRESS}" || true
     greenprint "VM console output (last 100 lines):"
     sudo tail -100 ${CONSOLE_LOG} 2>/dev/null || true
 fi
@@ -526,6 +545,7 @@ sleep 300
 # Check for ssh ready to go.
 greenprint "🛃 Checking for SSH is ready to go"
 for _ in $(seq 0 30); do
+    GUEST_ADDRESS="$(resolve_guest_ip "${TEST_UUID}-uefi")"
     RESULTS="$(wait_for_ssh_up $GUEST_ADDRESS)"
     if [[ $RESULTS == 1 ]]; then
         echo "SSH is ready now! 🥳"
