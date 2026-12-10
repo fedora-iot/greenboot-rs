@@ -496,8 +496,8 @@ EOF
 tee iso.yaml > /dev/null << EOF
 label: "${ISO_LABEL}"
 grub2:
-  default: "Install Greenboot (bootc)"
-  timeout: "5"
+  default: 0
+  timeout: 5
   entries:
     - name: "Install Greenboot (bootc)"
       linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text"
