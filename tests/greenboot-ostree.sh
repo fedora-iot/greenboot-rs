@@ -315,12 +315,25 @@ sudo tee /tmp/integration.xml > /dev/null << EOF
   <ip address='192.168.100.1' netmask='255.255.255.0'>
     <dhcp>
       <range start='192.168.100.2' end='192.168.100.254'/>
-      <host mac='34:49:22:B0:83:30' name='vm-1' ip='192.168.100.50'/>
+      <host mac='34:49:22:b0:83:30' name='vm-1' ip='192.168.100.50'/>
     </dhcp>
   </ip>
 </network>
 EOF
 if ! sudo virsh net-info integration > /dev/null 2>&1; then
+    sudo virsh net-define /tmp/integration.xml
+elif ! sudo virsh net-dumpxml integration | grep -qi '34:49:22:b0:83:30'; then
+    # A runner may carry a stale 'integration' network from an earlier
+    # job (e.g. defined before the static DHCP reservation existed).
+    # The reservation is required for reproducible guest addressing,
+    # so re-define the network from this run's XML. Farm runners are
+    # dedicated single-job hosts, so destroying the stale network is
+    # safe there.
+    greenprint "Existing integration network lacks the DHCP reservation; re-defining it"
+    if [[ $(sudo virsh net-info integration | grep 'Active' | awk '{print $2}') == 'yes' ]]; then
+        sudo virsh net-destroy integration || true
+    fi
+    sudo virsh net-undefine integration
     sudo virsh net-define /tmp/integration.xml
 fi
 if [[ $(sudo virsh net-info integration | grep 'Active' | awk '{print $2}') == 'no' ]]; then
@@ -520,7 +533,7 @@ enabled = ["greenboot-healthcheck.service", "greenboot-set-rollback-trigger.serv
 [[customizations.user]]
 name = "${SSH_USER}"
 description = "Administrator account"
-password = "\$6\$GRmb7S0p8vsYmXzH\$o0E020S.9JQGaHkszoog4ha4AQVs3sk8q0DvLjSMxoxHBKnB2FBXGQ/OkwZQfW/76ktHd0NX5nls2LPxPuUdl."
+password = "\$6\$GRmb7S0p8vsYmXzH\$o0E020S.9JQGaHkszoog4ha4AQVs3sk8q0DvLjSMxoxHBKnB2FBXGQ/OkwZQfW/76ktHd0NX5nls2LPxPuUdl." # gitleaks:allow
 key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCzxo5dEcS+LDK/OFAfHo6740EyoDM8aYaCkBala0FnWfMMTOq7PQe04ahB0eFLS3IlQtK5bpgzxBdFGVqF6uT5z4hhaPjQec0G3+BD5Pxo6V+SxShKZo+ZNGU3HVrF9p2V7QH0YFQj5B8F6AicA3fYh2BVUFECTPuMpy5A52ufWu0r4xOFmbU7SIhRQRAQz2u4yjXqBsrpYptAvyzzoN4gjUhNnwOHSPsvFpWoBFkWmqn0ytgHg3Vv9DlHW+45P02QH1UFedXR2MqLnwRI30qqtaOkVS+9rE/dhnR+XPpHHG+hv2TgMDAuQ3IK7Ab5m/yCbN73cxFifH4LST0vVG3Jx45xn+GTeHHhfkAfBSCtya6191jixbqyovpRunCBKexI5cfRPtWOitM3m7Mq26r7LpobMM+oOLUm4p0KKNIthWcmK9tYwXWSuGGfUQ+Y8gt7E0G06ZGbCPHOrxJ8lYQqXsif04piONPA/c9Hq43O99KPNGShONCS9oPFdOLRT3U= ostree-image-test"
 home = "/home/${SSH_USER}/"
 groups = ["wheel"]
@@ -601,7 +614,7 @@ sudo virt-install  --name="${IMAGE_KEY}"\
                    --disk path="${LIBVIRT_IMAGE_PATH}",format=qcow2 \
                    --ram 8192 \
                    --vcpus 2 \
-                   --network network=integration,mac=34:49:22:B0:83:30 \
+                   --network network=integration,mac=34:49:22:b0:83:30 \
                    --os-variant ${OS_VARIANT} \
                    --boot ${BOOT_ARGS} \
                    --tpm none \

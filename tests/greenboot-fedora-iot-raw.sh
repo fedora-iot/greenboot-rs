@@ -141,12 +141,25 @@ sudo tee /tmp/integration.xml > /dev/null << EOF
   <ip address='192.168.100.1' netmask='255.255.255.0'>
     <dhcp>
       <range start='192.168.100.2' end='192.168.100.254'/>
-      <host mac='34:49:22:B0:83:30' name='vm-1' ip='192.168.100.50'/>
+      <host mac='34:49:22:b0:83:30' name='vm-1' ip='192.168.100.50'/>
     </dhcp>
   </ip>
 </network>
 EOF
 if ! sudo virsh net-info integration > /dev/null 2>&1; then
+    sudo virsh net-define /tmp/integration.xml
+elif ! sudo virsh net-dumpxml integration | grep -qi '34:49:22:b0:83:30'; then
+    # A runner may carry a stale 'integration' network from an earlier
+    # job (e.g. defined before the static DHCP reservation existed).
+    # The reservation is required for reproducible guest addressing,
+    # so re-define the network from this run's XML. Farm runners are
+    # dedicated single-job hosts, so destroying the stale network is
+    # safe there.
+    greenprint "Existing integration network lacks the DHCP reservation; re-defining it"
+    if [[ $(sudo virsh net-info integration | grep 'Active' | awk '{print $2}') == 'yes' ]]; then
+        sudo virsh net-destroy integration || true
+    fi
+    sudo virsh net-undefine integration
     sudo virsh net-define /tmp/integration.xml
 fi
 if [[ $(sudo virsh net-info integration | grep 'Active' | awk '{print $2}') == 'no' ]]; then
@@ -256,7 +269,7 @@ sudo virt-install  --name="${IMAGE_KEY}"\
                    --disk path="${LIBVIRT_IMAGE_PATH}",format=raw \
                    --ram 8192 \
                    --vcpus 2 \
-                   --network network=integration,mac=34:49:22:B0:83:30 \
+                   --network network=integration,mac=34:49:22:b0:83:30 \
                    --os-variant ${OS_VARIANT} \
                    --boot ${BOOT_ARGS} \
                    --tpm none \
