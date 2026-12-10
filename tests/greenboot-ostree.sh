@@ -322,6 +322,19 @@ sudo tee /tmp/integration.xml > /dev/null << EOF
 EOF
 if ! sudo virsh net-info integration > /dev/null 2>&1; then
     sudo virsh net-define /tmp/integration.xml
+elif ! sudo virsh net-dumpxml integration | grep -qi '34:49:22:b0:83:30'; then
+    # A runner may carry a stale 'integration' network from an earlier
+    # job (e.g. defined before the static DHCP reservation existed).
+    # The reservation is required for reproducible guest addressing,
+    # so re-define the network from this run's XML. Farm runners are
+    # dedicated single-job hosts, so destroying the stale network is
+    # safe there.
+    greenprint "Existing integration network lacks the DHCP reservation; re-defining it"
+    if [[ $(sudo virsh net-info integration | grep 'Active' | awk '{print $2}') == 'yes' ]]; then
+        sudo virsh net-destroy integration || true
+    fi
+    sudo virsh net-undefine integration
+    sudo virsh net-define /tmp/integration.xml
 fi
 if [[ $(sudo virsh net-info integration | grep 'Active' | awk '{print $2}') == 'no' ]]; then
     sudo virsh net-start integration
