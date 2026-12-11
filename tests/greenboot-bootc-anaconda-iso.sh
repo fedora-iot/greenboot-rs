@@ -21,6 +21,7 @@ EOF
 echo -e "\033[0m"
 
 # Get OS info
+# shellcheck source=/dev/null
 source /etc/os-release
 if [[ -n "${TARGET_DISTRO:-}" ]]; then
     IFS='-' read -r ID VERSION_ID <<< "${TARGET_DISTRO}"
@@ -283,6 +284,7 @@ if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
     greenprint "Downloading greenboot RPMs from compose"
     rm -f greenboot-*.rpm
     # source: tests/common/download-compose-rpms.sh
+    # shellcheck source=common/download-compose-rpms.sh
     source "$(dirname "${BASH_SOURCE[0]}")/common/download-compose-rpms.sh"
     download_compose_rpms "${GREENBOOT_PACKAGES_URL}" "."
 fi
@@ -293,8 +295,8 @@ fi
 ##
 ###########################################################
 greenprint "Building bootc container with greenboot installed"
-podman login quay.io -u ${QUAY_USERNAME} -p ${QUAY_PASSWORD}
-podman login registry.stage.redhat.io -u ${STAGE_REDHAT_IO_USERNAME} -p ${STAGE_REDHAT_IO_TOKEN}
+podman login quay.io -u "${QUAY_USERNAME}" -p "${QUAY_PASSWORD}"
+podman login registry.stage.redhat.io -u "${STAGE_REDHAT_IO_USERNAME}" -p "${STAGE_REDHAT_IO_TOKEN}"
 
 # A Quay robot signs in as namespace+robot and pushes under namespace.
 TEST_IMAGE="quay.io/${QUAY_USERNAME%%+*}/greenboot-bootc:${TEST_UUID}"
@@ -443,8 +445,8 @@ podman run \
     --privileged \
     --pull=newer \
     --security-opt label=type:unconfined_t \
-    -v $(pwd)/config.json:/config.json \
-    -v $(pwd)/output:/output \
+    -v "$(pwd)"/config.json:/config.json \
+    -v "$(pwd)"/output:/output \
     -v /var/lib/containers/storage:/var/lib/containers/storage \
     ${BIB_URL} \
     --type anaconda-iso \
@@ -563,7 +565,7 @@ fi
 check_result
 
 # Add instance IP address into /etc/ansible/hosts
-tee ${TEMPDIR}/inventory > /dev/null << EOF
+tee "${TEMPDIR}"/inventory > /dev/null << EOF
 [greenboot_guest]
 ${GUEST_ADDRESS}
 
@@ -578,7 +580,7 @@ ansible_become_pass=${EDGE_USER_PASSWORD}
 EOF
 
 # Test greenboot functionality
-ansible-playbook -v -i /${TEMPDIR}/inventory -e boot_mount_status="${BOOT_MOUNT_STATUS}" greenboot-bootc.yaml || RESULTS=0
+ansible-playbook -v -i "${TEMPDIR}"/inventory -e boot_mount_status="${BOOT_MOUNT_STATUS}" greenboot-bootc.yaml || RESULTS=0
 
 # Test result checking
 check_result

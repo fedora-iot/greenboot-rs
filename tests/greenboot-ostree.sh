@@ -2,6 +2,7 @@
 set -exuo pipefail
 
 # Get OS data.
+# shellcheck source=/dev/null
 source /etc/os-release
 
 # Dumps details about the instance running the CI job.
@@ -184,6 +185,7 @@ if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
     # can write into it. restorecon below fixes the SELinux context afterward.
     sudo chown "$(id -u):$(id -g)" /var/www/html/packages
     # source: tests/common/download-compose-rpms.sh
+    # shellcheck source=common/download-compose-rpms.sh
     source "$(dirname "${BASH_SOURCE[0]}")/common/download-compose-rpms.sh"
     download_compose_rpms "${GREENBOOT_PACKAGES_URL}" "/var/www/html/packages"
     sudo createrepo_c /var/www/html/packages
