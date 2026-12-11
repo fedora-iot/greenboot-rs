@@ -1,0 +1,10 @@
+[RHEL-9.10-NIGHTLY-BaseOS]
+name=baseos
+baseurl=http://REPLACE_ME_HERE/rhel-9/nightly/RHEL-9/latest-RHEL-9.10.0/compose/BaseOS/REPLACE_ARCH_HERE/os/
+enabled=1
+gpgcheck=0
+[RHEL-9.10-NIGHTLY-AppStream]
+name=appstream
+baseurl=http://REPLACE_ME_HERE/rhel-9/nightly/RHEL-9/latest-RHEL-9.10.0/compose/AppStream/REPLACE_ARCH_HERE/os/
+enabled=1
+gpgcheck=0
