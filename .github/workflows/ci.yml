@@ -69,7 +69,7 @@ jobs:
       - name: Run tests with coverage
         run: make test-coverage
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@5975040f7f7d40edaff8d784b576fd65ae95c073 # v5.5.5
+        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: tests/coverage/lcov.info
