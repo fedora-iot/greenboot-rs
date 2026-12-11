@@ -261,21 +261,21 @@ where
     op_result
 }
 
-/// Check if greenboot-rollback.service successfully ran in the previous boot
-fn check_previous_rollback() -> Result<bool> {
-    log::debug!("Checking journalctl for previous rollback attempts...");
+/// Outcome of inspecting the previous boot's greenboot journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousJournal {
+    /// Previous boot journal is readable and contains "Rollback successful".
+    RollbackConfirmed,
+    /// Previous boot journal is readable and shows no rollback.
+    NoRollback,
+    /// Previous boot journal is missing, unreadable or empty.
+    Unavailable,
+}
 
-    let output = Command::new("journalctl")
-        .arg("-b")
-        .arg("-1")
-        .arg("-u")
-        .arg("greenboot-healthcheck.service")
-        .arg("--no-pager")
-        .output()
-        .context("Failed to execute journalctl command to check rollback status")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+/// Pure decision logic for the previous-boot journal check, separated from
+/// live subprocess execution so it can be unit tested.
+fn classify_previous_journal(status_success: bool, stderr: &str, stdout: &str) -> PreviousJournal {
+    if !status_success {
         // Check if failure is due to missing previous boot (expected on first boot)
         // Different systemd versions use different error messages:
         // - systemd 255+ (RHEL 10.2): "No journal boot entry found for the specified boot"
@@ -288,30 +288,127 @@ fn check_previous_rollback() -> Result<bool> {
             log::info!(
                 "No previous boot journal available (expected on first boot or systems with non-persistent journal). Skipping rollback check."
             );
-            return Ok(false);
+        } else {
+            log::warn!(
+                "journalctl command failed. stderr: {}. Continuing without rollback detection.",
+                stderr.trim()
+            );
         }
-        // For other failures, warn and continue in degraded mode
-        // greenboot can still function without rollback detection
-        log::warn!(
-            "journalctl command failed with status: {}. stderr: {}. Continuing without rollback detection.",
-            output.status,
-            stderr.trim()
-        );
-        return Ok(false);
+        return PreviousJournal::Unavailable;
     }
 
-    let journal_output = String::from_utf8_lossy(&output.stdout);
-
-    if journal_output.trim().is_empty() || journal_output.contains("-- No entries --") {
+    if stdout.trim().is_empty() || stdout.contains("-- No entries --") {
         log::debug!("No rollback service logs found in previous boot");
-        return Ok(false);
+        return PreviousJournal::Unavailable;
     }
 
-    // Check for specific success indicators
-    let success = journal_output.contains("Rollback successful");
+    if stdout.contains("Rollback successful") {
+        PreviousJournal::RollbackConfirmed
+    } else {
+        PreviousJournal::NoRollback
+    }
+}
 
-    log::debug!("Rollback detection result: {success}");
-    Ok(success)
+/// Check if greenboot-rollback.service successfully ran in the previous boot
+fn check_previous_rollback() -> Result<PreviousJournal> {
+    log::debug!("Checking journalctl for previous rollback attempts...");
+
+    let output = Command::new("journalctl")
+        .arg("-b")
+        .arg("-1")
+        .arg("-u")
+        .arg("greenboot-healthcheck.service")
+        .arg("--no-pager")
+        .output()
+        .context("Failed to execute journalctl command to check rollback status")?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let result = classify_previous_journal(output.status.success(), &stderr, &stdout);
+    log::debug!("Rollback detection result: {result:?}");
+    Ok(result)
+}
+
+/// Decide whether the grubenv fallback state is a rollback breadcrumb or a
+/// pending staged deployment. `ostree-finalize-staged` arms fallback=1 plus
+/// greenboot_next_deployment_id when a deployment is staged; `handle_rollback`
+/// re-arms fallback=1 with no next_deployment_id. Only the latter is a
+/// rollback breadcrumb.
+fn breadcrumb_indicators(
+    fallback: bool,
+    staged_pending: bool,
+    legacy_trigger: bool,
+    ostree_not_default: bool,
+) -> bool {
+    (fallback && !staged_pending) || legacy_trigger || ostree_not_default
+}
+
+/// Secondary fallback indicators, consulted when the previous boot journal
+/// cannot confirm (or rule out) a rollback. Never treats an unreadable or
+/// misresolved journal as proof that no rollback occurred.
+fn secondary_rollback_indicators() -> bool {
+    let fallback = get_fallback().unwrap_or(false);
+    let legacy_trigger = get_rollback_trigger().unwrap_or(false);
+    // A staged deployment carries fallback=1 plus greenboot_next_deployment_id;
+    // a missing/read-failed next_deployment_id means fallback is the breadcrumb.
+    let staged_pending = matches!(get_next_deployment_id(), Ok(Some(_)));
+    // On rpm-ostree, a booted deployment that is not the default indicates
+    // the system came up on the fallback deployment.
+    let ostree_not_default = matches!(detect_os_deployment(), Some("rpm-ostree"))
+        && matches!(is_booted_default(), Ok(false));
+    let breadcrumb =
+        breadcrumb_indicators(fallback, staged_pending, legacy_trigger, ostree_not_default);
+    if breadcrumb {
+        log::info!(
+            "Secondary rollback indicators: grubenv fallback={fallback}, staged deployment pending={staged_pending}, greenboot_rollback_trigger={legacy_trigger}, rpm-ostree booted not default={ostree_not_default}"
+        );
+    }
+    breadcrumb
+}
+
+/// Pure boot-state resolution, separated for unit testing.
+fn resolve_boot_state(
+    grub_fallback: Option<BootState>,
+    journal: PreviousJournal,
+    secondary_indicators: bool,
+) -> BootState {
+    if let Some(state) = grub_fallback {
+        return state;
+    }
+    match journal {
+        PreviousJournal::RollbackConfirmed => BootState::PreviousRollback,
+        PreviousJournal::NoRollback | PreviousJournal::Unavailable => {
+            if secondary_indicators {
+                let reason = match journal {
+                    PreviousJournal::Unavailable => "unavailable",
+                    _ => "readable but shows no rollback",
+                };
+                log::warn!(
+                    "Previous boot journal {reason} but fallback indicators are present; assuming a rollback occurred"
+                );
+                BootState::PreviousRollback
+            } else {
+                BootState::NormalBoot
+            }
+        }
+    }
+}
+
+/// Disarms GRUB fallback if it is armed. Logs the disarm and any failure so
+/// a silent no-op is observable in the journal.
+fn disarm_grub_fallback_if_armed() {
+    match get_fallback() {
+        Ok(true) => {
+            log::info!("Kernel booted successfully, disarming GRUB fallback before healthchecks");
+            with_boot_rw(unset_fallback).unwrap_or_else(|e: anyhow::Error| {
+                log::error!("Failed to unset GRUB fallback: {e}")
+            });
+        }
+        Ok(false) => {}
+        Err(e) => {
+            log::warn!("Could not read GRUB fallback state before healthchecks: {e}")
+        }
+    }
 }
 
 /// Boot state, decided before the healthchecks run.
@@ -416,11 +513,14 @@ fn health_check() -> Result<()> {
 
     if !container_mode {
         let boot_state = detect_grub_fallback().unwrap_or_else(|| {
-            if check_previous_rollback().unwrap_or(false) {
-                BootState::PreviousRollback
-            } else {
-                BootState::NormalBoot
-            }
+            let journal = check_previous_rollback().unwrap_or(PreviousJournal::Unavailable);
+            let secondary = match journal {
+                PreviousJournal::Unavailable | PreviousJournal::NoRollback => {
+                    secondary_rollback_indicators()
+                }
+                _ => false,
+            };
+            resolve_boot_state(None, journal, secondary)
         });
 
         match boot_state {
@@ -446,6 +546,7 @@ fn health_check() -> Result<()> {
             }
             BootState::PreviousRollback => {
                 previous_rollback = true;
+                disarm_grub_fallback_if_armed();
                 match detect_os_deployment() {
                     Some(manager) => log::info!(
                         "FALLBACK BOOT DETECTED! Default {manager} deployment has been rolled back."
@@ -456,14 +557,7 @@ fn health_check() -> Result<()> {
                 }
             }
             BootState::NormalBoot => {
-                if get_fallback().unwrap_or(false) {
-                    log::info!(
-                        "Kernel booted successfully, disarming GRUB fallback before healthchecks"
-                    );
-                    with_boot_rw(unset_fallback).unwrap_or_else(|e: anyhow::Error| {
-                        log::error!("Failed to unset GRUB fallback: {e}")
-                    });
-                }
+                disarm_grub_fallback_if_armed();
             }
             BootState::Unknown => {
                 state_unknown = true;
@@ -573,6 +667,14 @@ fn health_check() -> Result<()> {
                             unset_next_deployment_id()?;
                             unset_rollback_trigger()
                         })?;
+                        // Leave a durable breadcrumb so the next boot can classify
+                        // itself as PreviousRollback even if its journal is lost
+                        // across the reboot boundary. The rollback boot disarms it
+                        // once its healthchecks pass.
+                        with_boot_rw(set_fallback).unwrap_or_else(|e| {
+                            log::error!("Failed to re-arm GRUB fallback after rollback: {e}")
+                        });
+                        log::info!("Re-armed GRUB fallback as rollback breadcrumb");
                         handle_reboot(true)?;
                     }
                     None => {
@@ -662,7 +764,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BootState, GreenbootConfig, classify_fallback, detect_grub_fallback, health_check,
+        BootState, GreenbootConfig, PreviousJournal, breadcrumb_indicators, classify_fallback,
+        classify_previous_journal, detect_grub_fallback, health_check, resolve_boot_state,
         strip_bash_comment,
     };
     use std::fs;
@@ -929,6 +1032,152 @@ GREENBOOT_MAX_BOOT_ATTEMPTS=5
                 );
             });
         }
+    }
+
+    #[test]
+    fn clean_first_boot_is_normal_boot() {
+        // No previous journal, no fallback indicators.
+        let journal = classify_previous_journal(
+            false,
+            "Data from the specified boot (-1) is not available: No such boot ID in journal",
+            "",
+        );
+        assert_eq!(journal, PreviousJournal::Unavailable);
+        assert_eq!(
+            resolve_boot_state(None, journal, false),
+            BootState::NormalBoot
+        );
+    }
+
+    #[test]
+    fn readable_previous_journal_without_rollback_is_normal_boot() {
+        let journal = classify_previous_journal(true, "", "greenboot[1]: health-check passed\n");
+        assert_eq!(journal, PreviousJournal::NoRollback);
+        assert_eq!(
+            resolve_boot_state(None, journal, false),
+            BootState::NormalBoot
+        );
+    }
+
+    #[test]
+    fn no_rollback_journal_with_breadcrumb_resolves_to_rollback_handling() {
+        // Journal readable but shows no rollback (the verification boot's -1
+        // resolved to an earlier boot after a clock step), while grubenv still
+        // carries the fallback=1 breadcrumb the rollback path left. This must
+        // not degrade to NormalBoot.
+        let journal = classify_previous_journal(true, "", "greenboot[1]: health-check passed\n");
+        assert_eq!(journal, PreviousJournal::NoRollback);
+        assert_eq!(
+            resolve_boot_state(None, journal, true),
+            BootState::PreviousRollback
+        );
+        // Without indicators the readable journal is trusted as NormalBoot.
+        assert_eq!(
+            resolve_boot_state(None, journal, false),
+            BootState::NormalBoot
+        );
+    }
+
+    #[test]
+    fn breadcrumb_indicators_distinguish_staged_from_rollback() {
+        // fallback=1 with a staged deployment pending is not a rollback.
+        assert!(!breadcrumb_indicators(true, true, false, false));
+        // fallback=1 without a staged deployment is the rollback breadcrumb.
+        assert!(breadcrumb_indicators(true, false, false, false));
+        assert!(!breadcrumb_indicators(false, false, false, false));
+        // The legacy trigger and a not-default deployment arm indicators
+        // regardless of staging state.
+        assert!(breadcrumb_indicators(false, true, true, false));
+        assert!(breadcrumb_indicators(false, true, false, true));
+    }
+
+    #[test]
+    fn previous_journal_with_rollback_successful_is_previous_rollback() {
+        let journal = classify_previous_journal(true, "", "greenboot[1]: Rollback successful\n");
+        assert_eq!(journal, PreviousJournal::RollbackConfirmed);
+        assert_eq!(
+            resolve_boot_state(None, journal, false),
+            BootState::PreviousRollback
+        );
+        // Secondary indicators are irrelevant once the journal confirms the rollback.
+        assert_eq!(
+            resolve_boot_state(None, journal, true),
+            BootState::PreviousRollback
+        );
+    }
+
+    #[test]
+    fn unavailable_journal_with_fallback_var_resolves_to_rollback_handling() {
+        // The CI failure signature: journalctl cannot see boot -1, but grubenv
+        // still carries fallback=1, so this must not degrade to NormalBoot.
+        let journal = classify_previous_journal(
+            false,
+            "No journal boot entry found for the specified boot",
+            "",
+        );
+        assert_eq!(journal, PreviousJournal::Unavailable);
+        assert_eq!(
+            resolve_boot_state(None, journal, true),
+            BootState::PreviousRollback
+        );
+    }
+
+    #[test]
+    fn empty_journal_with_fallback_var_resolves_to_rollback_handling() {
+        let journal = classify_previous_journal(true, "", "-- No entries --\n");
+        assert_eq!(journal, PreviousJournal::Unavailable);
+        assert_eq!(
+            resolve_boot_state(None, journal, true),
+            BootState::PreviousRollback
+        );
+    }
+
+    #[test]
+    fn unavailable_journal_without_fallback_vars_is_normal_boot() {
+        let journal = classify_previous_journal(true, "", "   \n");
+        assert_eq!(journal, PreviousJournal::Unavailable);
+        assert_eq!(
+            resolve_boot_state(None, journal, false),
+            BootState::NormalBoot
+        );
+    }
+
+    #[test]
+    fn grub_fallback_state_wins_over_journal_and_secondary_indicators() {
+        for journal in [
+            PreviousJournal::RollbackConfirmed,
+            PreviousJournal::NoRollback,
+            PreviousJournal::Unavailable,
+        ] {
+            assert_eq!(
+                resolve_boot_state(Some(BootState::GrubFallback), journal, true),
+                BootState::GrubFallback
+            );
+        }
+    }
+
+    #[test]
+    fn unfinalized_update_and_unknown_branches_are_preserved() {
+        for journal in [
+            PreviousJournal::RollbackConfirmed,
+            PreviousJournal::NoRollback,
+            PreviousJournal::Unavailable,
+        ] {
+            assert_eq!(
+                resolve_boot_state(Some(BootState::UnfinalizedUpdate), journal, true),
+                BootState::UnfinalizedUpdate
+            );
+            assert_eq!(
+                resolve_boot_state(Some(BootState::Unknown), journal, true),
+                BootState::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn journalctl_failure_without_known_message_is_unavailable() {
+        let journal = classify_previous_journal(false, "some unexpected error", "");
+        assert_eq!(journal, PreviousJournal::Unavailable);
     }
 
     /// Covers the boot-state handling up to the first motd write, which fails
