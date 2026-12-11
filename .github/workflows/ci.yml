@@ -87,6 +87,48 @@ jobs:
         with:
           path: tests/coverage/html/
 
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect changed bash scripts
+        id: changed
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+          fi
+          if ! git cat-file -e "$BASE" 2>/dev/null; then
+            BASE="$(git rev-list --max-count=1 HEAD^)"
+          fi
+          CHANGED=$(git diff --name-only "$BASE" HEAD -- '*.sh')
+          echo "Changed bash scripts:"
+          echo "${CHANGED:-<none>}"
+          {
+            echo 'files<<EOF'
+            echo "$CHANGED"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+          if [ -n "$CHANGED" ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install shellcheck
+        if: steps.changed.outputs.any == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+      - name: ShellCheck
+        if: steps.changed.outputs.any == 'true'
+        working-directory: tests
+        run: shellcheck -x --severity=warning *.sh common/*.sh
+
   deploy-pages:
     name: Deploy coverage to GitHub Pages
     needs: build_and_test_with_coverage
