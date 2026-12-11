@@ -564,7 +564,7 @@ sudo virt-install  --name="${TEST_UUID}-uefi"\
                    --os-variant ${OS_VARIANT} \
                    --location "/var/lib/libvirt/images/install.iso",kernel=images/pxeboot/vmlinuz,initrd=images/pxeboot/initrd.img \
                    --initrd-inject greenboot-installer.ks \
-                   --extra-args "console=ttyS0,115200 inst.stage2=hd:LABEL=${ISO_LABEL} inst.ks=file:/greenboot-installer.ks" \
+                   --extra-args "console=ttyS0,115200 inst.stage2=hd:LABEL=${ISO_LABEL} inst.ks=file:/greenboot-installer.ks selinux=0" \
                    --boot ${BOOT_ARGS} \
                    --tpm none \
                    --graphics none \
