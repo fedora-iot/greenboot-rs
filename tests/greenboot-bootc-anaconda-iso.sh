@@ -37,6 +37,13 @@ SSH_KEY_PUB=$(cat "${SSH_KEY}".pub)
 EDGE_USER=core
 EDGE_USER_PASSWORD=foobar
 CONSOLE_LOG=/tmp/vm-console.log
+# Preserve the VM serial console in the tmt data dir so farm artifacts
+# include it even when the run is killed by the test timeout.
+if [[ -n "${TMT_TEST_DATADIR:-}" ]]; then
+    cp_vm_console() { sudo cp "${CONSOLE_LOG}" "${TMT_TEST_DATADIR}/vm-console.log" 2>/dev/null || true; }
+    trap cp_vm_console EXIT
+    trap 'cp_vm_console; exit 143' TERM INT
+fi
 
 COPR_CHROOT=""
 PR_NUM="${PR_NUMBER:-0}"
@@ -54,33 +61,38 @@ case "${ID}-${VERSION_ID}" in
     "fedora-44")
         OS_VARIANT="fedora-unknown"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:44"
-        BIB_URL="quay.io/centos-bootc/bootc-image-builder:latest"
+        INSTALLER_BASE_IMAGE_URL="quay.io/fedora/fedora-bootc:44"
+        XORRISO_PKG="xorrisofs"
         BOOT_ARGS="uefi"
         ;;
     "fedora-45")
         OS_VARIANT="fedora-unknown"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:45"
-        BIB_URL="quay.io/centos-bootc/bootc-image-builder:latest"
+        INSTALLER_BASE_IMAGE_URL="quay.io/fedora/fedora-bootc:45"
+        XORRISO_PKG="xorrisofs"
         BOOT_ARGS="uefi"
         ;;
     "fedora-rawhide")
         OS_VARIANT="fedora-rawhide"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:rawhide"
-        BIB_URL="quay.io/centos-bootc/bootc-image-builder:latest"
+        INSTALLER_BASE_IMAGE_URL="quay.io/fedora/fedora-bootc:rawhide"
+        XORRISO_PKG="xorrisofs"
         BOOT_ARGS="uefi"
         COPR_CHROOT="fedora-rawhide-${ARCH}"
         ;;
     "centos-10")
         OS_VARIANT="centos-stream9"
         BASE_IMAGE_URL="quay.io/centos-bootc/centos-bootc:stream10"
-        BIB_URL="quay.io/centos-bootc/bootc-image-builder:latest"
+        INSTALLER_BASE_IMAGE_URL="quay.io/centos-bootc/centos-bootc:stream10"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
         COPR_CHROOT="centos-stream-10-${ARCH}"
         ;;
     "rhel-9.8")
         OS_VARIANT="rhel9-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.8"
-        BIB_URL="registry.stage.redhat.io/rhel9/bootc-image-builder:9.8"
+        INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.8"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-9-${ARCH}"
         { set +x; } 2>/dev/null
@@ -94,7 +106,8 @@ case "${ID}-${VERSION_ID}" in
     "rhel-9.9")
         OS_VARIANT="rhel9-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.9"
-        BIB_URL="registry.stage.redhat.io/rhel9/bootc-image-builder:9.9"
+        INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel9/rhel-bootc:9.9"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-9-${ARCH}"
         { set +x; } 2>/dev/null
@@ -108,7 +121,8 @@ case "${ID}-${VERSION_ID}" in
     "rhel-10.2")
         OS_VARIANT="rhel10-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.2"
-        BIB_URL="registry.stage.redhat.io/rhel10/bootc-image-builder:10.2"
+        INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.2"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-10-${ARCH}"
         { set +x; } 2>/dev/null
@@ -122,7 +136,8 @@ case "${ID}-${VERSION_ID}" in
     "rhel-10.3")
         OS_VARIANT="rhel10-unknown"
         BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.3"
-        BIB_URL="registry.stage.redhat.io/rhel10/bootc-image-builder:10.3"
+        INSTALLER_BASE_IMAGE_URL="registry.stage.redhat.io/rhel10/rhel-bootc:10.3"
+        XORRISO_PKG="xorriso"
         BOOT_ARGS="uefi"
         COPR_CHROOT="centos-stream-10-${ARCH}"
         { set +x; } 2>/dev/null
@@ -303,14 +318,15 @@ tee Containerfile > /dev/null << EOF
 FROM ${BASE_IMAGE_URL}
 EOF
 
-# F45 moved repo configs to /usr/share/dnf5/repos.d; BIB's depsolve only
-# checks the classic path. Restore copies there; no-op elsewhere.
+# F45 moved repo configs to /usr/share/dnf5/repos.d. Restore copies to the
+# classic path so dnf in both the payload and installer builds sees them;
+# no-op elsewhere.
 tee -a Containerfile > /dev/null << EOF
 RUN cp /usr/share/dnf5/repos.d/*.repo /etc/yum.repos.d/ 2>/dev/null || true
 EOF
 
 # RHEL repo is always needed: Copr path uses it for dnf deps,
-# anaconda-iso BIB uses it for depsolve
+# the anaconda installer build uses it for dnf
 case "${ID}-${VERSION_ID}" in
     "rhel-9.8")
         tee -a Containerfile > /dev/null << EOF
@@ -416,26 +432,109 @@ podman push "${TEST_IMAGE}"
 
 ###########################################################
 ##
-## BIB to convert bootc container to qcow2/iso images
+## Build an anaconda installer container and convert it
+## to a bootc-generic-iso with image-builder
 ##
 ###########################################################
-greenprint "Using BIB to convert container to anaconda iso"
-tee config.json > /dev/null << EOF
-{
-  "customizations": {
-    "installer": {
-      "kickstart": {
-        "contents": "text --non-interactive\nzerombr\nclearpart --all --initlabel --disklabel=gpt\nautopart --nohome --type=plain --fstype=xfs\nnetwork --bootproto=dhcp --device=link --activate --onboot=on\nbootloader --append=\"console=ttyS0,115200\"\npoweroff\n"
-      },
-      "modules": {
-        "disable": [
-          "org.fedoraproject.Anaconda.Modules.Users"
-        ]
-      }
-    }
-  }
-}
+# bootc-generic-iso embeds a payload container into an
+# anaconda installer ISO built from a separate installer
+# container. The installer Containerfile installs anaconda
+# with dnf instead of relying on a BIB-style internal
+# depsolve (the archived bootc-image-builder failed on
+# Fedora 44/45 RPMs, see issue #213).
+IMAGE_BUILDER_URL="ghcr.io/osbuild/image-builder-cli:latest"
+ISO_LABEL="Greenboot-Installer"
+INSTALLER_IMAGE="localhost/greenboot-anaconda-installer:${TEST_UUID}"
+
+# image-builder and the installer payload path only support x86_64 and aarch64
+case "${ARCH}" in
+    x86_64|aarch64) ;;
+    *)
+        echo "bootc-generic-iso is not supported on ${ARCH}; skipping ISO build" >&2
+        exit 1
+        ;;
+esac
+
+greenprint "Building anaconda installer container"
+tee Containerfile.installer > /dev/null << EOF
+FROM ${INSTALLER_BASE_IMAGE_URL}
+RUN cp /usr/share/dnf5/repos.d/*.repo /etc/yum.repos.d/ 2>/dev/null || true
+RUN dnf install -y anaconda anaconda-install-img-deps anaconda-dracut \
+    dracut-config-generic dracut-network net-tools \
+    grub2-efi-x64-cdboot ${XORRISO_PKG} squashfs-tools jq
+RUN dnf clean all
+RUN mkdir -p /boot/efi && cp -ra /usr/lib/efi/*/*/EFI /boot/efi
 EOF
+
+# RHEL stage repos are needed for the anaconda packages in the installer too
+case "${ID}-${VERSION_ID}" in
+    "rhel-9.8"|"rhel-9.9"|"rhel-10.2"|"rhel-10.3")
+        tee -a Containerfile.installer > /dev/null << EOF
+COPY files/rhel-$(echo "${VERSION_ID}" | tr . -).repo /etc/yum.repos.d/
+EOF
+        ;;
+esac
+
+# Unattended kickstart. The payload is installed from the containers-storage
+# copy embedded in the ISO via --bootc-installer-payload-ref (offline install).
+tee greenboot-installer.ks > /dev/null << EOF
+text --non-interactive
+zerombr
+clearpart --all --initlabel --disklabel=gpt
+autopart --nohome --type=plain --fstype=xfs
+network --bootproto=dhcp --device=link --activate --onboot=on
+bootloader --append="console=ttyS0,115200"
+rootpw --lock
+poweroff
+bootc --source-imgref containers-storage:${TEST_IMAGE} --target-imgref ${TEST_IMAGE}
+EOF
+
+# Anaconda runtime setup distilled from lorax's runtime-postinstall template,
+# matching the upstream bootc-generic-iso example (ondrejbudai/bootc-isos).
+tee -a Containerfile.installer > /dev/null << 'EOF'
+RUN echo "install:x:0:0:root:/root:/usr/libexec/anaconda/run-anaconda" >> /etc/passwd && \
+    echo "install::14438:0:99999:7:::" >> /etc/shadow && \
+    passwd -d root && \
+    mv /usr/share/anaconda/list-harddrives-stub /usr/bin/list-harddrives && \
+    mv /etc/yum.repos.d /etc/anaconda.repos.d && \
+    ln -s /lib/systemd/system/anaconda.target /etc/systemd/system/default.target && \
+    rm -v /usr/lib/systemd/system-generators/systemd-gpt-auto-generator && \
+    rm -f /usr/lib/systemd/system/autovt@.service && \
+    ln -sf /usr/lib/systemd/system/anaconda-shell@.service /usr/lib/systemd/system/autovt@.service && \
+    mkdir -p /usr/lib/systemd/logind.conf.d && \
+    printf "[Login]\nReserveVT=2\n" > /usr/lib/systemd/logind.conf.d/anaconda-shell.conf
+RUN kernel=$(kernel-install list --json pretty | jq -r '.[] | select(.has_kernel == true) | .version') && \
+    DRACUT_NO_XATTR=1 dracut -v --force --zstd --reproducible --no-hostonly \
+    --add "anaconda" \
+    "/usr/lib/modules/${kernel}/initramfs.img" "${kernel}"
+RUN mkdir -p /usr/lib/image-builder/bootc
+EOF
+
+# ISO label and grub entries. console=ttyS0 mirrors the old anaconda-iso
+# virt-install extra-args; the kickstart is injected via --initrd-inject.
+tee iso.yaml > /dev/null << EOF
+label: "${ISO_LABEL}"
+grub2:
+  default: 0
+  timeout: 5
+  entries:
+    - name: "Install Greenboot (bootc)"
+      linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text selinux=0"
+      initrd: "/images/pxeboot/initrd.img"
+EOF
+tee -a Containerfile.installer > /dev/null << EOF
+COPY iso.yaml /usr/lib/image-builder/bootc/iso.yaml
+EOF
+
+podman build --retry=5 --retry-delay=10s -t "${INSTALLER_IMAGE}" -f Containerfile.installer .
+
+greenprint "Checking image-builder availability"
+if ! podman pull "${IMAGE_BUILDER_URL}"; then
+    echo "image-builder container ${IMAGE_BUILDER_URL} is not pullable;" >&2
+    echo "bootc-generic-iso builds require ghcr.io access. Aborting." >&2
+    exit 1
+fi
+
 sudo rm -fr output && mkdir -p output
 podman run \
     --rm \
@@ -443,18 +542,24 @@ podman run \
     --privileged \
     --pull=newer \
     --security-opt label=type:unconfined_t \
-    -v $(pwd)/config.json:/config.json \
     -v $(pwd)/output:/output \
     -v /var/lib/containers/storage:/var/lib/containers/storage \
-    ${BIB_URL} \
-    --type anaconda-iso \
-    --config /config.json \
-    --rootfs xfs \
-    --use-librepo=true \
-    "${TEST_IMAGE}"
+    ${IMAGE_BUILDER_URL} \
+    build \
+    --output-dir /output \
+    --bootc-ref "${INSTALLER_IMAGE}" \
+    --bootc-installer-payload-ref "${TEST_IMAGE}" \
+    --bootc-default-fs xfs \
+    bootc-generic-iso
 
-greenprint "Copying BIB ISO to libvirt images"
-sudo cp output/bootiso/install.iso /var/lib/libvirt/images/install.iso
+ISO_PATH=$(find output -name '*.iso' -type f | head -n 1)
+if [[ -z "${ISO_PATH}" ]]; then
+    echo "image-builder did not produce an ISO in $(pwd)/output" >&2
+    find output -type f >&2 || true
+    exit 1
+fi
+greenprint "Copying installer ISO (${ISO_PATH}) to libvirt images"
+sudo cp "${ISO_PATH}" /var/lib/libvirt/images/install.iso
 
 ###########################################################
 ##
@@ -477,14 +582,35 @@ sudo virt-install  --name="${TEST_UUID}-uefi"\
                    --os-type linux \
                    --os-variant ${OS_VARIANT} \
                    --location "/var/lib/libvirt/images/install.iso",kernel=images/pxeboot/vmlinuz,initrd=images/pxeboot/initrd.img \
-                   --extra-args "console=ttyS0,115200 inst.stage2=hd:LABEL=${ISO_LABEL} inst.ks=hd:LABEL=${ISO_LABEL}:/osbuild.ks" \
+                   --initrd-inject greenboot-installer.ks \
+                   --extra-args "console=ttyS0,115200 inst.stage2=hd:LABEL=${ISO_LABEL} inst.ks=file:/greenboot-installer.ks selinux=0" \
                    --boot ${BOOT_ARGS} \
                    --tpm none \
                    --graphics none \
                    --serial file,path=${CONSOLE_LOG} \
                    --noautoconsole \
-                   --wait=-1 \
                    --noreboot
+
+# With --noautoconsole and no --wait, virt-install returns as soon as the
+# domain starts. Wait for the install VM to power off (the kickstart ends
+# with poweroff), streaming the serial console so the log is in output.txt
+# even if we hit the tmt timeout.
+greenprint "Waiting for anaconda install to finish (streaming ${CONSOLE_LOG})"
+LAST_LINE=0
+for attempt in $(seq 1 110); do
+    if [[ "$(sudo virsh domstate "${TEST_UUID}-uefi")" == "shut off" ]]; then
+        echo "Install VM powered off after ~$((attempt * 30))s"
+        break
+    fi
+    sudo tail -n +$((LAST_LINE + 1)) "${CONSOLE_LOG}" 2>/dev/null || true
+    LAST_LINE=$(sudo wc -l < "${CONSOLE_LOG}" 2>/dev/null || echo "${LAST_LINE}")
+    sleep 30
+done
+sudo tail -60 "${CONSOLE_LOG}" 2>/dev/null || true
+if [[ "$(sudo virsh domstate "${TEST_UUID}-uefi")" != "shut off" ]]; then
+    echo "ERROR: install VM did not power off in time; last console output above" >&2
+    exit 1
+fi
 greenprint "Starting UEFI VM"
 sudo virsh start "${TEST_UUID}-uefi"
 
