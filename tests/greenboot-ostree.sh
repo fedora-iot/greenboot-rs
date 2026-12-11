@@ -605,6 +605,22 @@ poweroff
 %post --log=/var/log/anaconda/post-install.log --erroronfail
 # no sudo password for SSH user
 echo -e '${SSH_USER}\tALL=(ALL)\tNOPASSWD: ALL' >> /etc/sudoers
+
+# Enable persistent journald storage.
+#
+# greenboot decides whether the previous boot was a rollback by reading that
+# boot's journal (journalctl -b -1). With the default volatile storage the
+# journal lives in /run and is lost on reboot, so check_previous_rollback()
+# takes its "No previous boot journal available ... Skipping rollback check."
+# early return, BootState::PreviousRollback is never reached, and
+# "FALLBACK BOOT DETECTED!" is never logged -- failing the post-rollback
+# assertions in greenboot-ostree.yaml even though the rollback itself worked.
+#
+# The bootc images already have persistent storage and pass the same
+# assertions; this brings the ostree image in line. /var is the persistent
+# stateroot on ostree systems, so the directory survives reboots and
+# deployment changes.
+mkdir -p /var/log/journal
 %end
 STOPHERE
 
