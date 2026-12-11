@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+mod raid;
+
 use anyhow::{Context, Result, bail};
+use raid::Access::{Read, Write};
 use std::process::Command;
 use std::str;
 
@@ -9,7 +12,7 @@ static GRUB_PATH: &str = "/boot/grub2/grubenv";
 
 /// fetches boot_counter value, none if not set
 pub fn get_boot_counter() -> Result<Option<i32>> {
-    get_boot_counter_at(GRUB_PATH)
+    raid::with_counter_env(GRUB_PATH, Read, get_boot_counter_at)
 }
 
 fn get_boot_counter_at(grub_path: &str) -> Result<Option<i32>> {
@@ -38,7 +41,9 @@ fn get_boot_counter_at(grub_path: &str) -> Result<Option<i32>> {
 
 /// sets grub variable boot_counter if not set
 pub fn set_boot_counter(reboot_count: u16) -> Result<()> {
-    set_boot_counter_at(reboot_count, GRUB_PATH)
+    raid::with_counter_env(GRUB_PATH, Write, |path| {
+        set_boot_counter_at(reboot_count, path)
+    })
 }
 
 fn set_boot_counter_at(reboot_count: u16, grub_path: &str) -> Result<()> {
@@ -61,7 +66,7 @@ fn set_boot_counter_at(reboot_count: u16, grub_path: &str) -> Result<()> {
 }
 /// sets grub variable boot_success
 pub fn set_boot_status(success: bool) -> Result<()> {
-    set_boot_status_at(success, GRUB_PATH)
+    raid::with_counter_env(GRUB_PATH, Write, |path| set_boot_status_at(success, path))
 }
 
 fn set_boot_status_at(success: bool, grub_path: &str) -> Result<()> {
@@ -75,7 +80,7 @@ fn set_boot_status_at(success: bool, grub_path: &str) -> Result<()> {
 
 /// unset boot_counter
 pub fn unset_boot_counter() -> Result<()> {
-    unset_boot_counter_at(GRUB_PATH)
+    raid::with_counter_env(GRUB_PATH, Write, unset_boot_counter_at)
 }
 
 fn unset_boot_counter_at(grub_path: &str) -> Result<()> {
