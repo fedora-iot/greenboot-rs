@@ -6,6 +6,10 @@ OnFailureJobMode=fail
 RequiresMountsFor=/boot
 RequiresMountsFor=/etc
 RefuseManualStart=yes
+# Ensure persistent journal logs are accessible before the healthcheck
+# queries the previous boot's journal (rollback detection).
+After=systemd-journal-flush.service
+After=local-fs.target
 
 [Service]
 Type=oneshot
