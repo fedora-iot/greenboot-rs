@@ -88,6 +88,26 @@ GREENBOOT_PACKAGES_URL=""
 # PR_NUMBER is only needed for the Copr path; default it so `set -u` doesn't
 # crash when running in compose-RPM mode without it set.
 PR_NUMBER="${PR_NUMBER:-}"
+DISTRO_OVERRIDE_ADDED=false
+
+# Transaction 0 (base OS) of an edge-commit depsolves only the distro
+# repositories from /etc/osbuild-composer/repositories/<distro>.json, so the
+# blueprint's unpinned greenboot requirement resolves to the stock build and
+# Transaction 1 (which does see the payload repos) can't upgrade it.
+# Append the Copr repo to the distro override so Transaction 0 can pick the
+# PR build itself.
+add_copr_repo_to_distro_override() {
+    local override_file=$1
+    local tmp
+    tmp=$(mktemp)
+    jq --arg url "${COPR_REPO_URL}" --arg arch "${ARCH}" \
+        '.[$arch] += [{name: "greenboot-copr", baseurl: $url, check_gpg: false, check_ssl: false}]' \
+        "$override_file" > "$tmp"
+    sudo cp "$tmp" "$override_file"
+    rm -f "$tmp"
+    DISTRO_OVERRIDE_ADDED=true
+    greenprint "🔍 Appended greenboot Copr repo to distro override ${override_file}"
+}
 
 # Unlike Fedora IoT / CentOS Stream Edge, RHEL nightly composes don't ship any
 # enabled repos in the resulting ostree commit. Without a repo baked into the
@@ -121,7 +141,10 @@ case "${ID}-${VERSION_ID}" in
         BOOT_ARGS="uefi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no"
         BOOT_LOCATION="https://composes.stream.centos.org/production/latest-CentOS-Stream-9/compose/BaseOS/${ARCH}/os/"
         COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
-        sudo cp files/centos-stream-9.json /etc/osbuild-composer/repositories/centos-9.json;;
+        sudo cp files/centos-stream-9.json /etc/osbuild-composer/repositories/centos-9.json
+        if [[ "${USE_COMPOSE_RPMS}" == false ]]; then
+            add_copr_repo_to_distro_override /etc/osbuild-composer/repositories/centos-9.json
+        fi;;
     "rhel-9.8")
         OSTREE_REF="rhel/9/${ARCH}/edge"
         OS_VARIANT="rhel9-unknown"
@@ -135,6 +158,9 @@ case "${ID}-${VERSION_ID}" in
         GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
         GUEST_REPO_APPSTREAM_URL="${BOOT_LOCATION/BaseOS/AppStream}"
         sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-8-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-98.json > /dev/null
+        if [[ "${USE_COMPOSE_RPMS}" == false ]]; then
+            add_copr_repo_to_distro_override /etc/osbuild-composer/repositories/rhel-98.json
+        fi
         set -x
         ;;
     "rhel-9.9")
@@ -150,6 +176,9 @@ case "${ID}-${VERSION_ID}" in
         GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
         GUEST_REPO_APPSTREAM_URL="${BOOT_LOCATION/BaseOS/AppStream}"
         sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-99.json > /dev/null
+        if [[ "${USE_COMPOSE_RPMS}" == false ]]; then
+            add_copr_repo_to_distro_override /etc/osbuild-composer/repositories/rhel-99.json
+        fi
         set -x
         ;;
     *)
@@ -224,6 +253,13 @@ url = "${COPR_REPO_URL}"
 check_gpg = false
 check_ssl = false
 EOF
+    copr_added=skipped
+    if [[ "${DISTRO_OVERRIDE_ADDED}" == true ]]; then
+        # The Copr repo is now a distro system source; the weldr API rejects
+        # 'sources add' for it ("is a system source, it cannot be changed"),
+        # which is exactly what we want: Transaction 0 resolves it directly.
+        greenprint "Copr repo already registered as distro override; skipping weldr source registration"
+    else
     copr_added=false
     for _ in $(seq 0 30); do
         if sudo composer-cli sources add /tmp/greenboot-copr.toml; then
@@ -233,6 +269,7 @@ EOF
         greenprint "Copr source not ready yet, retrying in 30s..."
         sleep 30
     done
+    fi
 
     if [ "$copr_added" = false ]; then
         echo "Failed to add Copr source after 30 attempts."
@@ -436,6 +473,26 @@ build_image() {
     greenprint "💬 Getting compose log and metadata"
     get_compose_log "$COMPOSE_ID"
     get_compose_metadata "$COMPOSE_ID"
+    # Stop the background journal watcher now so it can't hold the test's
+    # output open past an exit 1 (which hung tmt until the 90m timeout).
+    sudo pkill -P "${WORKER_JOURNAL_PID}" || true
+
+    # Surface every greenboot-related line from the osbuild log so the test
+    # output shows exactly which greenboot RPM the ostree commit was built
+    # with, and fail loudly if the expected Copr NEVR is absent.
+    if [[ -n "${GREENBOOT_EXPECTED_NVR}" ]]; then
+        greenprint "🔍 Verifying greenboot package installed by the compose"
+        grep -iE "greenboot" "${LOG_FILE}" | tee /tmp/compose-greenboot-log.txt || true
+        greenprint "🔍 greenboot-related lines from the osbuild worker journal"
+        sudo journalctl --no-pager -u "${WORKER_UNIT}" | grep -iE "greenboot" | tail -80 || true
+        if grep -qF "${GREENBOOT_EXPECTED_NVR}" /tmp/compose-greenboot-log.txt; then
+            greenprint "✅ compose log references expected greenboot build: ${GREENBOOT_EXPECTED_NVR}"
+        else
+            greenprint "❌ compose log does NOT reference expected greenboot build ${GREENBOOT_EXPECTED_NVR}"
+            greenprint "Check /tmp/compose-greenboot-log.txt above for what was installed instead"
+            exit 1
+        fi
+    fi
 
     # Did the compose finish with success?
     if [[ $COMPOSE_STATUS != FINISHED ]] && [[ $COMPOSE_STATUS != success ]]; then
@@ -444,7 +501,7 @@ build_image() {
     fi
 
     # Stop watching the worker journal.
-    sudo pkill -P ${WORKER_JOURNAL_PID}
+    sudo pkill -P ${WORKER_JOURNAL_PID} || true
 }
 
 # Wait for the ssh server up to be.
@@ -635,6 +692,19 @@ if [[ $RESULTS != 1 ]]; then
     sudo tail -100 ${CONSOLE_LOG} 2>/dev/null || true
 fi
 check_result
+
+greenprint "🔍 Verifying greenboot version inside the VM before running the test"
+VM_GREENBOOT=$(ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}" "rpm -q greenboot greenboot-default-health-checks 2>&1 || true")
+echo "packages in VM:"
+echo "$VM_GREENBOOT"
+ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}" "rpm -q --qf '%{name} %{version}-%{release}\n' greenboot greenboot-default-health-checks"
+greenprint "🔍 greenboot-healthcheck.service as installed in the VM"
+ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}" "systemctl cat greenboot-healthcheck.service"
+if [[ -n "${GREENBOOT_EXPECTED_NVR}" ]] && ! grep -qF "${GREENBOOT_EXPECTED_NVR}" <<< "$VM_GREENBOOT"; then
+    greenprint "❌ greenboot in the VM does NOT match the expected build ${GREENBOOT_EXPECTED_NVR}"
+    exit 1
+fi
+greenprint "✅ greenboot in the VM matches the expected build ${GREENBOOT_EXPECTED_NVR}"
 
 greenprint "🛃 Copying binary and script files to edge vm"
 
