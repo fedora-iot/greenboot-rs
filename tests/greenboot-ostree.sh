@@ -13,6 +13,9 @@ USER=$(whoami)
 ARCH=$(uname -m)
 KERNEL=$(uname -r)
 
+source "$(dirname "${BASH_SOURCE[0]}")/common/guest-rpm-source.sh"
+select_greenboot_rpm_source
+
 echo -e "\033[0;36m"
 cat << EOF
 ------------------------------------------------------------------------------
@@ -65,7 +68,7 @@ sudo localectl set-locale LANG=en_US.UTF-8
 
 # Install required packages
 greenprint "Install required packages"
-sudo dnf install -y --nogpgcheck httpd osbuild osbuild-composer composer-cli ansible-core podman qemu-img firewalld qemu-kvm libvirt-client libvirt-daemon-kvm libvirt-daemon virt-install lorax gobject-introspection
+sudo dnf install -y --nogpgcheck httpd osbuild osbuild-composer composer-cli ansible-core podman qemu-img firewalld qemu-kvm libvirt-client libvirt-daemon-kvm libvirt-daemon virt-install lorax gobject-introspection jq
 
 # Avoid collection installation filed sometime
 for _ in $(seq 0 30); do
@@ -77,13 +80,6 @@ for _ in $(seq 0 30); do
     sleep 10
 done
 
-# RPM acquisition mode:
-#   If DOWNLOAD_NODE and COMPOSE_ID are both set -> download from compose
-#   Otherwise -> install greenboot from Copr (default)
-USE_COMPOSE_RPMS=false
-if [[ -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
-    USE_COMPOSE_RPMS=true
-fi
 GREENBOOT_PACKAGES_URL=""
 # PR_NUMBER is only needed for the Copr path; default it so `set -u` doesn't
 # crash when running in compose-RPM mode without it set.
@@ -106,7 +102,23 @@ GUEST_REPO_APPSTREAM_URL=""
 sudo mkdir -p /etc/osbuild-composer/repositories
 
 # Set os-variant and boot location used by virt-install.
-case "${ID}-${VERSION_ID}" in
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest && "${ID}-${VERSION_ID}" == rhel-9.* ]]; then
+    OSTREE_REF="rhel/9/${ARCH}/edge"
+    OS_VARIANT="rhel9-unknown"
+    BOOT_LOCATION="${GREENBOOT_OSTREE_BASEOS_URL:?Set GREENBOOT_OSTREE_BASEOS_URL to the RHEL 9 installer tree}"
+    GUEST_REPO_ID="greenboot-guest-base"
+    GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
+    GUEST_REPO_APPSTREAM_URL="${GREENBOOT_OSTREE_APPSTREAM_URL:-${BOOT_LOCATION/BaseOS/AppStream}}"
+    # Use the same credential-free compose repositories for composer
+    # and for rpm-ostree operations in the resulting test guest.
+    jq --arg arch "${ARCH}" --arg baseos "${GUEST_REPO_BASEOS_URL}" \
+        --arg appstream "${GUEST_REPO_APPSTREAM_URL}" '
+        {($arch): [.[$arch][] |
+            select(.name == "baseos" or .name == "appstream") |
+            .baseurl = (if .name == "baseos" then $baseos else $appstream end)]}
+    ' files/rhel-9-9-0.json | sudo tee "/etc/osbuild-composer/repositories/rhel-${VERSION_ID/./}.json" >/dev/null
+else
+    case "${ID}-${VERSION_ID}" in
     "fedora-"*)
         OSTREE_REF="fedora/${VERSION_ID}/${ARCH}/iot"
         OS_NAME="fedora-iot"
@@ -128,7 +140,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         BOOT_LOCATION="http://${DOWNLOAD_NODE}/rhel-9/nightly/RHEL-9/latest-RHEL-9.8.0/compose/BaseOS/${ARCH}/os/"
         COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         GUEST_REPO_ID="rhel-9-8"
@@ -143,7 +155,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         BOOT_LOCATION="http://${DOWNLOAD_NODE}/rhel-9/nightly/RHEL-9/latest-RHEL-9.9.0/compose/BaseOS/${ARCH}/os/"
         COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         GUEST_REPO_ID="rhel-9-9"
@@ -158,7 +170,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         BOOT_LOCATION="http://${DOWNLOAD_NODE}/rhel-9/nightly/RHEL-9/latest-RHEL-9.10.0/compose/BaseOS/${ARCH}/os/"
         COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         GUEST_REPO_ID="rhel-9-10"
@@ -170,7 +182,8 @@ case "${ID}-${VERSION_ID}" in
     *)
         echo "unsupported distro: ${ID}-${VERSION_ID}"
         exit 1;;
-esac
+    esac
+fi
 
 # Check ostree_key permissions
 KEY_PERMISSION_PRE=$(stat -L -c "%a %G %U" key/ostree_key | grep -oP '\d+' | head -n 1)
@@ -188,35 +201,40 @@ sudo systemctl enable --now httpd.service
 greenprint "Start osbuild-composer.socket"
 sudo systemctl enable --now osbuild-composer.socket
 
-if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
-    # Layer in a pre-built greenboot RPM from compose instead of Copr, e.g.
-    # for RHEL targets where Copr only provides a CentOS Stream approximation.
-    greenprint "Downloading greenboot RPMs from compose: ${GREENBOOT_PACKAGES_URL}"
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest || -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+    # Serve prebuilt RPMs to osbuild-composer from a local repository.
+    rpm_repo="packages"
+    repo_id="greenboot-compose"
+    if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+        rpm_repo="rpm-${TEST_UUID}"
+        repo_id="greenboot-guest-${TEST_UUID}"
+    fi
+    rpm_dir="${HTTPD_PATH}/${rpm_repo}"
+    GREENBOOT_SOURCE_READY_URL="http://127.0.0.1/${rpm_repo}/"
     sudo dnf install -y --nogpgcheck createrepo_c
-    sudo mkdir -p /var/www/html/packages
-    # /var/www/html is root-owned (created by the httpd package); hand it to
-    # the current user so the unprivileged curl calls in download_compose_rpms
-    # can write into it. restorecon below fixes the SELinux context afterward.
-    sudo chown "$(id -u):$(id -g)" /var/www/html/packages
-    # source: tests/common/download-compose-rpms.sh
-    source "$(dirname "${BASH_SOURCE[0]}")/common/download-compose-rpms.sh"
-    download_compose_rpms "${GREENBOOT_PACKAGES_URL}" "/var/www/html/packages"
-    sudo createrepo_c /var/www/html/packages
-    sudo restorecon -Rv /var/www/html/packages
-    # Register the local repo with osbuild-composer so blueprints depsolve
-    # picks up the compose RPMs instead of falling back to the nightly repo.
-    greenprint "Adding local compose RPM repo as osbuild-composer source"
-    sudo tee /tmp/greenboot-compose.toml > /dev/null << EOF
-id = "greenboot-compose"
-name = "Local compose greenboot RPMs"
+    sudo install -d -o "$(id -u)" -g "$(id -g)" "${rpm_dir}"
+    if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+        trap 'sudo composer-cli sources delete "${repo_id}" >/dev/null 2>&1 || true; sudo rm -rf -- "${rpm_dir}"' EXIT
+        stage_guest_rpms "${rpm_dir}"
+    else
+        greenprint "Downloading greenboot RPMs from compose: ${GREENBOOT_PACKAGES_URL}"
+        source "$(dirname "${BASH_SOURCE[0]}")/common/download-compose-rpms.sh"
+        download_compose_rpms "${GREENBOOT_PACKAGES_URL}" "${rpm_dir}"
+    fi
+    sudo createrepo_c "${rpm_dir}"
+    sudo restorecon -Rv "${rpm_dir}"
+    greenprint "Adding local RPM repo as osbuild-composer source"
+    tee "${TEMPDIR}/greenboot-rpms.toml" > /dev/null << EOF
+id = "${repo_id}"
+name = "Local greenboot test RPMs"
 type = "yum-baseurl"
-url = "http://127.0.0.1/packages/"
+url = "${GREENBOOT_SOURCE_READY_URL}"
 check_gpg = false
 check_ssl = false
 EOF
     compose_source_added=false
     for _ in $(seq 0 30); do
-        if sudo composer-cli sources add /tmp/greenboot-compose.toml; then
+        if sudo composer-cli sources add "${TEMPDIR}/greenboot-rpms.toml"; then
             compose_source_added=true
             break
         fi
@@ -230,6 +248,7 @@ EOF
     fi
 else
     # Add Copr repo as osbuild-composer source for greenboot PR builds
+    GREENBOOT_SOURCE_READY_URL="${COPR_REPO_URL}"
     greenprint "Adding Copr source for greenboot PR #${PR_NUMBER}"
     sudo tee /tmp/greenboot-copr.toml > /dev/null << EOF
 id = "greenboot-copr"
@@ -261,31 +280,29 @@ fi
 # release reliably outranks the stock "0.el9" release.
 #
 # Wait for Copr's repo metadata to be queryable before the compose starts.
-if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
-    GREENBOOT_SOURCE_READY_URL="http://127.0.0.1/packages/"
-else
-    GREENBOOT_SOURCE_READY_URL="${COPR_REPO_URL}"
-fi
-
 greenprint "Waiting for greenboot source metadata to be ready at ${GREENBOOT_SOURCE_READY_URL}"
-GREENBOOT_EXPECTED_NVR=""
+RESOLVED_GREENBOOT_NVR=""
 for _ in $(seq 0 30); do
-    GREENBOOT_EXPECTED_NVR=$(sudo dnf repoquery \
+    RESOLVED_GREENBOOT_NVR=$(sudo dnf repoquery \
         --repofrompath="greenboot-source-ready,${GREENBOOT_SOURCE_READY_URL}" \
         --disablerepo='*' --enablerepo=greenboot-source-ready \
         --quiet --qf '%{name}-%{version}-%{release}' --latest-limit=1 greenboot || true)
-    if [ -n "$GREENBOOT_EXPECTED_NVR" ]; then
+    if [ -n "$RESOLVED_GREENBOOT_NVR" ]; then
         break
     fi
-    greenprint "Copr metadata not ready yet, retrying in 30s..."
+    greenprint "RPM metadata not ready yet, retrying in 30s..."
     sleep 30
 done
 
-if [ -z "$GREENBOOT_EXPECTED_NVR" ]; then
+if [ -z "$RESOLVED_GREENBOOT_NVR" ]; then
     echo "Failed to confirm greenboot source is ready at ${GREENBOOT_SOURCE_READY_URL}"
     exit 1
 fi
-greenprint "Expecting depsolve to resolve greenboot to ${GREENBOOT_EXPECTED_NVR}"
+EXPECTED_GREENBOOT_NVRS=("$RESOLVED_GREENBOOT_NVR")
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    EXPECTED_GREENBOOT_NVRS=("${GUEST_RPM_NVRS[@]}")
+fi
+greenprint "Expecting depsolve to resolve ${EXPECTED_GREENBOOT_NVRS[*]}"
 
 # Start firewalld
 greenprint "Start firewalld"
@@ -398,18 +415,16 @@ build_image() {
     sudo composer-cli blueprints push "$blueprint_file"
     sudo composer-cli blueprints depsolve "$blueprint_name" | tee /tmp/depsolve-output.txt
 
-    # Fail loudly if greenboot didn't resolve to our Copr build (e.g. a
-    # future stock-package rebuild outranks it) instead of silently testing
-    # the wrong package.
     greenprint "🔍 Verifying greenboot source"
-    if grep -qi "${GREENBOOT_EXPECTED_NVR}" /tmp/depsolve-output.txt; then
-        greenprint "✅ greenboot resolved to expected build: ${GREENBOOT_EXPECTED_NVR}"
-    else
-        greenprint "❌ greenboot did NOT resolve to the expected build ${GREENBOOT_EXPECTED_NVR}"
-        greenprint "Resolved greenboot package(s) in depsolve output:"
-        grep -i "greenboot" /tmp/depsolve-output.txt || true
-        exit 1
-    fi
+    local expected_nvr
+    for expected_nvr in "${EXPECTED_GREENBOOT_NVRS[@]}"; do
+        if ! grep -Fq "${expected_nvr}" /tmp/depsolve-output.txt; then
+            greenprint "❌ Depsolve did not resolve the expected build ${expected_nvr}"
+            grep -i "greenboot" /tmp/depsolve-output.txt || true
+            exit 1
+        fi
+        greenprint "✅ Depsolve resolved ${expected_nvr}"
+    done
 
     # Get worker unit file so we can watch the journal.
     WORKER_UNIT=$(sudo systemctl list-units | grep -o -E "osbuild.*worker.*\.service")
@@ -650,6 +665,10 @@ if [[ $RESULTS != 1 ]]; then
     sudo tail -100 ${CONSOLE_LOG} 2>/dev/null || true
 fi
 check_result
+
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    assert_guest_rpm_nvrs sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${SSH_USER}@${GUEST_ADDRESS}"
+fi
 
 greenprint "🛃 Copying binary and script files to edge vm"
 

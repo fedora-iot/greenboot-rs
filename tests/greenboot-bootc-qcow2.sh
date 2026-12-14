@@ -51,16 +51,15 @@ CONSOLE_LOG=/tmp/vm-console.log
 COPR_CHROOT=""
 PR_NUM="${PR_NUMBER:-0}"
 
-# RPM acquisition mode:
-#   If DOWNLOAD_NODE and COMPOSE_ID are both set -> download from compose
-#   Otherwise -> install greenboot from Copr (default)
-USE_COMPOSE_RPMS=false
-if [[ -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
-    USE_COMPOSE_RPMS=true
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/common/guest-rpm-source.sh"
+select_greenboot_rpm_source
 GREENBOOT_PACKAGES_URL=""
 
-case "${ID}-${VERSION_ID}" in
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    source "$(dirname "${BASH_SOURCE[0]}")/common/guest-bootc.sh"
+    guest_bootc_images
+else
+    case "${ID}-${VERSION_ID}" in
     "fedora-44")
         OS_VARIANT="fedora-unknown"
         BASE_IMAGE_URL="quay.io/fedora/fedora-iot:44"
@@ -96,7 +95,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-8.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-8.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -110,7 +109,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-9.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -124,7 +123,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-10.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-9-10.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -138,7 +137,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-2.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-2.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -152,7 +151,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-3.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-3.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -166,7 +165,7 @@ case "${ID}-${VERSION_ID}" in
         { set +x; } 2>/dev/null
         sed -i "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-10-4.repo
         sed -i "s/REPLACE_ARCH_HERE/${ARCH}/g" files/rhel-10-4.repo
-        if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
+        if [[ "${GREENBOOT_RPM_SOURCE}" == compose ]]; then
             GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-10/composes/RHEL-10/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
         fi
         set -x
@@ -174,7 +173,8 @@ case "${ID}-${VERSION_ID}" in
     *)
         echo "unsupported distro: ${ID}-${VERSION_ID}"
         exit 1;;
-esac
+    esac
+fi
 
 # Colorful output.
 function greenprint {
@@ -303,7 +303,10 @@ greenprint "Copying test assets"
 ## Optionally download greenboot rpm packages from compose
 ##
 ###########################################################
-if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    rm -rf greenboot-guest-rpms
+    stage_guest_rpms greenboot-guest-rpms
+elif [[ "${GREENBOOT_RPM_SOURCE}" == compose && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
     greenprint "Downloading greenboot RPMs from compose"
     rm -f greenboot-*.rpm
     # source: tests/common/download-compose-rpms.sh
@@ -317,50 +320,28 @@ fi
 ##
 ###########################################################
 greenprint "Building bootc container with greenboot installed"
-podman login quay.io -u ${QUAY_USERNAME} -p ${QUAY_PASSWORD}
-podman login registry.stage.redhat.io -u ${STAGE_REDHAT_IO_USERNAME} -p ${STAGE_REDHAT_IO_TOKEN}
+PODMAN_PUSH_ARGS=()
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    start_guest_registry
+else
+    podman login quay.io -u ${QUAY_USERNAME} -p ${QUAY_PASSWORD}
+    podman login registry.stage.redhat.io -u ${STAGE_REDHAT_IO_USERNAME} -p ${STAGE_REDHAT_IO_TOKEN}
 
-# A Quay robot signs in as namespace+robot and pushes under namespace.
-TEST_IMAGE="quay.io/${QUAY_USERNAME%%+*}/greenboot-bootc:${TEST_UUID}"
+    # A Quay robot signs in as namespace+robot and pushes under namespace.
+    TEST_IMAGE="quay.io/${QUAY_USERNAME%%+*}/greenboot-bootc:${TEST_UUID}"
+fi
 
 tee Containerfile > /dev/null << EOF
 FROM ${BASE_IMAGE_URL}
 EOF
 
-# RHEL repo is always needed: Copr path uses it for dnf deps,
-# qcow2 BIB uses it for depsolve
-case "${ID}-${VERSION_ID}" in
-    "rhel-9.8")
-        tee -a Containerfile > /dev/null << EOF
-COPY files/rhel-9-8.repo /etc/yum.repos.d/rhel-9-8.repo
+# The RHEL staging images use the nightly compose repositories for DNF and BIB.
+if [[ "${GREENBOOT_RPM_SOURCE}" != guest && "${ID}" == rhel ]]; then
+    rhel_repo="rhel-${VERSION_ID//./-}.repo"
+    tee -a Containerfile > /dev/null << EOF
+COPY files/${rhel_repo} /etc/yum.repos.d/${rhel_repo}
 EOF
-        ;;
-    "rhel-9.9")
-        tee -a Containerfile > /dev/null << EOF
-COPY files/rhel-9-9.repo /etc/yum.repos.d/rhel-9-9.repo
-EOF
-        ;;
-    "rhel-9.10")
-        tee -a Containerfile > /dev/null << EOF
-COPY files/rhel-9-10.repo /etc/yum.repos.d/rhel-9-10.repo
-EOF
-        ;;
-    "rhel-10.2")
-        tee -a Containerfile > /dev/null << EOF
-COPY files/rhel-10-2.repo /etc/yum.repos.d/rhel-10-2.repo
-EOF
-        ;;
-    "rhel-10.3")
-        tee -a Containerfile > /dev/null << EOF
-COPY files/rhel-10-3.repo /etc/yum.repos.d/rhel-10-3.repo
-EOF
-        ;;
-    "rhel-10.4")
-        tee -a Containerfile > /dev/null << EOF
-COPY files/rhel-10-4.repo /etc/yum.repos.d/rhel-10-4.repo
-EOF
-        ;;
-esac
+fi
 
 # Listing greenboot/greenboot-default-health-checks by name isn't enough to
 # guarantee the Copr build gets picked: dnf always resolves to the highest
@@ -374,7 +355,9 @@ esac
 # of bug for the ostree/osbuild-composer flow).
 GREENBOOT_COPR_REPO_ID="copr:copr.fedorainfracloud.org:packit:fedora-iot-greenboot-rs-${PR_NUM}"
 
-if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    append_guest_bootc_rpms
+elif [[ "${GREENBOOT_RPM_SOURCE}" == compose && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
     tee -a Containerfile > /dev/null << EOF
 COPY greenboot-*.rpm /tmp/
 RUN dnf install -y /tmp/greenboot-*.rpm && \
@@ -440,8 +423,8 @@ if [ "$build_success" = false ]; then
     exit 1
 fi
 
-greenprint "Pushing bootc container to quay.io"
-podman push "${TEST_IMAGE}"
+greenprint "Pushing bootc container ${TEST_IMAGE}"
+podman push "${PODMAN_PUSH_ARGS[@]}" "${TEST_IMAGE}"
 
 ###########################################################
 ##
@@ -565,6 +548,10 @@ if [[ $RESULTS != 1 ]]; then
 fi
 check_result
 
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    assert_guest_rpm_nvrs sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${EDGE_USER}@${GUEST_ADDRESS}"
+fi
+
 ###########################################################
 ##
 ## Build upgrade container with failing-unit installed
@@ -576,8 +563,8 @@ FROM ${TEST_IMAGE}
 RUN dnf install -y https://kite-webhook-prod.s3.amazonaws.com/greenboot-failing-unit-1.0-1.el8.noarch.rpm
 EOF
 podman build --retry=5 --retry-delay=10s -t "${TEST_IMAGE}" -f Containerfile .
-greenprint "Pushing upgrade container to quay.io"
-podman push "${TEST_IMAGE}"
+greenprint "Pushing upgrade container ${TEST_IMAGE}"
+podman push "${PODMAN_PUSH_ARGS[@]}" "${TEST_IMAGE}"
 
 ###########################################################
 ##
@@ -615,6 +602,10 @@ if [[ $RESULTS != 1 ]]; then
     sudo tail -100 ${CONSOLE_LOG} 2>/dev/null || true
 fi
 check_result
+
+if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
+    assert_guest_rpm_nvrs sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${EDGE_USER}@${GUEST_ADDRESS}"
+fi
 
 # Add instance IP address into /etc/ansible/hosts
 tee ${TEMPDIR}/inventory > /dev/null << EOF
