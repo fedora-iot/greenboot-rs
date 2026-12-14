@@ -549,7 +549,7 @@ fi
 check_result
 
 if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
-    assert_guest_rpm_nvrs sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${EDGE_USER}@${GUEST_ADDRESS}"
+    assert_guest_rpms sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${EDGE_USER}@${GUEST_ADDRESS}"
 fi
 
 ###########################################################
@@ -604,7 +604,7 @@ fi
 check_result
 
 if [[ "${GREENBOOT_RPM_SOURCE}" == guest ]]; then
-    assert_guest_rpm_nvrs sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${EDGE_USER}@${GUEST_ADDRESS}"
+    assert_guest_rpms sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" "${EDGE_USER}@${GUEST_ADDRESS}"
 fi
 
 # Add instance IP address into /etc/ansible/hosts

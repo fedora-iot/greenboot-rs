@@ -51,6 +51,8 @@ GREENBOOT_EXPECTED_NVR=greenboot-0.16.7-1.el10 \
 ```
 
 Both `greenboot` and `greenboot-default-health-checks` must be present.
+The test compares the installed NVR and SHA-256 header digest of both RPMs
+with the staged artifacts.
 The bootc tests publish their images to a temporary registry on the
 libvirt integration network. Enterprise Linux test hosts use the
 corresponding public CentOS Stream bootc base by default. Set

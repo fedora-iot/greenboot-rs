@@ -32,11 +32,14 @@ start_guest_registry() {
 }
 
 append_guest_bootc_rpms() {
+    # DNF can leave a stock RPM installed when it has the same NVR as
+    # the supplied RPM. Install dependencies first, then replace the files.
     cat >> Containerfile <<EOF
 COPY greenboot-guest-rpms/*.rpm /tmp/greenboot-rpms/
 RUN dnf install -y /tmp/greenboot-rpms/*.rpm && \
-    test "\$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' greenboot)" = '${GUEST_RPM_NVRS[0]}' && \
-    test "\$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}' greenboot-default-health-checks)" = '${GUEST_RPM_NVRS[1]}' && \
+    rpm --upgrade --replacepkgs /tmp/greenboot-rpms/*.rpm && \
+    test "\$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SHA256HEADER}' greenboot)" = '${GUEST_RPM_FINGERPRINTS[0]}' && \
+    test "\$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SHA256HEADER}' greenboot-default-health-checks)" = '${GUEST_RPM_FINGERPRINTS[1]}' && \
     rm -rf /tmp/greenboot-rpms && \
     systemctl enable greenboot-healthcheck.service
 EOF
