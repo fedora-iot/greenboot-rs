@@ -2,6 +2,7 @@
 set -exuo pipefail
 
 # Get OS data.
+# shellcheck source=/dev/null
 source /etc/os-release
 if [[ -n "${TARGET_DISTRO:-}" ]]; then
     IFS='-' read -r ID VERSION_ID <<< "${TARGET_DISTRO}"
@@ -372,7 +373,7 @@ fi
 # Wait for SSH to come up
 greenprint "⏳ Waiting for SSH to be ready at ${GUEST_ADDRESS}"
 for _ in $(seq 0 60); do
-    RESULTS="$(wait_for_ssh_up $GUEST_ADDRESS)"
+    RESULTS="$(wait_for_ssh_up "$GUEST_ADDRESS")"
     if [[ $RESULTS == 1 ]]; then
         greenprint "✅ SSH is ready!"
         break
@@ -423,7 +424,7 @@ if [[ ! "${INSTALLED_VERSION}" =~ ${LEGACY_GREENBOOT_VERSION} ]]; then
 
     greenprint "⏳ Waiting for SSH after downgrade reboot (IP: ${GUEST_ADDRESS})"
     for _ in $(seq 0 60); do
-        RESULTS="$(wait_for_ssh_up $GUEST_ADDRESS)"
+        RESULTS="$(wait_for_ssh_up "$GUEST_ADDRESS")"
         if [[ $RESULTS == 1 ]]; then
             greenprint "✅ SSH is ready after downgrade!"
             break
@@ -546,7 +547,7 @@ done
 
 greenprint "🛃 Checking for SSH after rollback"
 for _ in $(seq 0 60); do
-    RESULTS="$(wait_for_ssh_up $GUEST_ADDRESS)"
+    RESULTS="$(wait_for_ssh_up "$GUEST_ADDRESS")"
     if [[ $RESULTS == 1 ]]; then
         greenprint "✅ SSH is ready after rollback!"
         break
