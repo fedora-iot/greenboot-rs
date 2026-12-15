@@ -87,6 +87,10 @@
         - name: greenboot healthcheck service should be active
           command: systemctl is-active greenboot-healthcheck.service
           register: result_greenboot_active
+          # SSH can be available before the healthchecks finish after rollback.
+          until: result_greenboot_active.stdout == "active"
+          retries: 15
+          delay: 4
           when: boot_layout == "separate"
 
         # /boot is automounted in the rootfs layout; its idle timeout unmounts /boot
