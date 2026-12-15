@@ -500,7 +500,7 @@ grub2:
   timeout: 5
   entries:
     - name: "Install Greenboot (bootc)"
-      linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text"
+      linux: "/images/pxeboot/vmlinuz console=ttyS0,115200 inst.text enforcing=0"
       initrd: "/images/pxeboot/initrd.img"
 EOF
 tee -a Containerfile.installer > /dev/null << EOF
@@ -564,7 +564,7 @@ sudo virt-install  --name="${TEST_UUID}-uefi"\
                    --os-variant ${OS_VARIANT} \
                    --location "/var/lib/libvirt/images/install.iso",kernel=images/pxeboot/vmlinuz,initrd=images/pxeboot/initrd.img \
                    --initrd-inject greenboot-installer.ks \
-                   --extra-args "console=ttyS0,115200 inst.stage2=hd:LABEL=${ISO_LABEL} inst.ks=file:/greenboot-installer.ks" \
+                   --extra-args "console=ttyS0,115200 inst.stage2=hd:LABEL=${ISO_LABEL} inst.ks=file:/greenboot-installer.ks enforcing=0" \
                    --boot ${BOOT_ARGS} \
                    --tpm none \
                    --graphics none \
