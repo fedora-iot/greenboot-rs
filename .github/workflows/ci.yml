@@ -45,6 +45,34 @@ jobs:
           dnf install -y make gcc git clippy cargo rust
       - run: cargo clippy -- -D warnings -D clippy::panic -D clippy::todo
 
+  grub-raid-coverage:
+    name: GRUB RAID mount tests with coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y dosfstools e2fsprogs grub-common
+          cargo install cargo-llvm-cov --locked
+      - name: Exercise counter operations on a read-only ESP
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash tests/grub-raid-coverage.sh
+        run: cargo llvm-cov --target x86_64-unknown-linux-gnu --lib --lcov --output-path "$RUNNER_TEMP/raid.lcov" -- --ignored --exact grub::raid::tests::counter_operations_preserve_the_installation_id
+      - name: Upload mount test coverage to Codecov
+        uses: codecov/codecov-action@5975040f7f7d40edaff8d784b576fd65ae95c073 # v5.5.5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ${{ runner.temp }}/raid.lcov
+          disable_search: true
+          fail_ci_if_error: true
+
   build_and_test_with_coverage:
     name: Build, test with coverage
     runs-on: ubuntu-latest
