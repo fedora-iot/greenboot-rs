@@ -1,0 +1,421 @@
+---
+# Automated AI PR review via the Claude Code GitHub Action (Project Judoon,
+# THEEDGE-4992). Deployed from the virt-s1/rhel-edge pilot (THEEDGE-4881).
+# Auth is Google Vertex AI with Workload Identity Federation (no direct
+# Anthropic API key, no secrets). See claude-review-setup.md for what this
+# workflow needs, and the internal team-operations repo for the real values
+# and one-time GCP/IAM setup steps.
+name: Claude review
+
+on:
+  # pull_request_target, not pull_request: GitHub withholds repo Variables
+  # and Secrets from pull_request runs triggered by a fork, so
+  # GCP_WORKLOAD_IDENTITY_PROVIDER arrives empty and auth fails outright --
+  # which is nearly every real contributor PR here. pull_request_target runs
+  # in the base repo's context instead, so secrets/vars are available.
+  # claude-code-action v1.0.236 normalizes pull_request_target to
+  # pull_request internally, so its own actor write-permission check and
+  # base-branch restore of its SENSITIVE_PATHS (.claude, .mcp.json,
+  # .claude.json, .gitmodules, .ripgreprc, CLAUDE.md, CLAUDE.local.md,
+  # .husky) still apply. The checkout and nested-config sweep steps below
+  # add what that restore doesn't cover.
+  pull_request_target:
+    types:
+      - opened
+      - synchronize
+  # Manual override for the author_association gate below (e.g. a
+  # first-time contributor's otherwise-legitimate PR): a repo
+  # collaborator can force a review by commenting "/claude-review" on
+  # the PR. issue_comment fires for comments on both issues and PRs and
+  # runs with full repo-secret access regardless of who commented --
+  # unlike workflow_dispatch, GitHub does not gate who can post a comment --
+  # so the authorize job below re-checks that the comment is actually on a
+  # PR and that the commenter (not the PR author) is at least a
+  # COLLABORATOR before trusting the trigger.
+  issue_comment:
+    types:
+      - created
+
+# Only the review job needs write access; everything else stays read-only.
+permissions: {}
+
+# Cancel a superseded review when new commits are pushed to the same PR, so we
+# do not pay for reviews of stale diffs. Concurrency grouping/cancellation is
+# evaluated when a run is created, before the authorize job's trust check
+# even starts -- so cancel-in-progress must not be unconditionally true, or
+# *any* comment on a PR (not just a valid /claude-review from a collaborator)
+# would join this group and cancel a real review already running, only to
+# then resolve to proceed=false and skip. Only a new pull_request_target run
+# (a genuinely superseding commit) cancels the in-progress run; an
+# issue_comment run -- valid command or not -- just queues behind it.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
+jobs:
+  authorize:
+    name: Authorize review trigger
+    # Defence-in-depth gate, computed in its own job (no secrets, no
+    # elevated permissions) so a malformed/untrusted trigger is a quiet
+    # "review job skipped" rather than a failing status check. Both
+    # triggers run in the base repo's context with secrets available, so
+    # the review job below (and the Vertex WIF auth it does, meaning no
+    # credential is ever minted) only runs once this job says so.
+    # - pull_request_target: checks the PR author's association.
+    # - issue_comment: checks the *commenter's* association instead (the PR
+    #   author may be nobody in particular), and additionally requires the
+    #   comment to be on a PR (not a plain issue -- issue_comment fires for
+    #   both) and to contain the "/claude-review" command at the start of a
+    #   line, word-bounded (so "/claude-reviewer, please look" doesn't
+    #   count) -- GitHub Actions expressions have no regex/substring
+    #   functions to express that, so it's done in bash here instead.
+    #
+    # Both branches trust GitHub's author_association string rather than
+    # querying actual push access (which would need `administration: read`,
+    # broader than any other permission this workflow holds anywhere). Fine
+    # today: every current collaborator on this repo has write or admin
+    # access. If someone is ever added as a read-only collaborator, they'd
+    # pass this gate -- claude-code-action's own write-permission check
+    # downstream would still reject them, just after the Vertex credential
+    # is already minted (and immediately moved out of the checkout, per the
+    # step below).
+    #
+    # The `if:` below is a cheap optimization only, not a security boundary
+    # (the bash check below is the real gate either way): it keeps this job
+    # from spinning up a runner for every comment on every issue repo-wide.
+    # It can't be precise (GitHub Actions expressions can't word-boundary
+    # match), so a near-miss like "/claude-reviewer ..." still reaches the
+    # runner and is caught there -- that's fine, it's not meant to stop that
+    # case, just the bulk of unrelated comments. Uses contains(), not
+    # startsWith(): the bash grep below matches "/claude-review" at the
+    # start of any line, not just the start of the whole comment, so the
+    # pre-filter must allow that too or it'd never let those through.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       contains(github.event.comment.body, '/claude-review'))
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - name: Check trust and command
+        id: check
+        env:
+          PR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          IS_PR_COMMENT: ${{ github.event.issue.pull_request && 'true' || 'false' }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          proceed=false
+          case "$GITHUB_EVENT_NAME" in
+            pull_request_target)
+              case "$PR_ASSOCIATION" in
+                OWNER|MEMBER|COLLABORATOR) proceed=true ;;
+              esac
+              ;;
+            issue_comment)
+              if [ "$IS_PR_COMMENT" = "true" ] && grep -qE '^/claude-review([[:space:]]|$)' <<<"$COMMENT_BODY"; then
+                case "$COMMENT_ASSOCIATION" in
+                  OWNER|MEMBER|COLLABORATOR) proceed=true ;;
+                esac
+              fi
+              ;;
+          esac
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
+
+  review:
+    name: "🤖 Claude review"
+    needs: authorize
+    if: needs.authorize.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write  # required for Vertex AI OIDC / Workload Identity Federation
+      actions: read  # lets the agent view CI job logs/results on this PR
+    env:
+      ANTHROPIC_VERTEX_PROJECT_ID: ${{ vars.ANTHROPIC_VERTEX_PROJECT_ID }}
+      CLOUD_ML_REGION: ${{ vars.CLOUD_ML_REGION }}
+    steps:
+      - name: Resolve PR context
+        # Normalizes PR number/base branch/checkout ref across both trigger
+        # types, since only pull_request_target populates
+        # github.event.pull_request. issue_comment only gives us the PR
+        # (issue) number, so look the rest up; everything event-supplied is
+        # passed through env, never interpolated into the shell, per the
+        # same rule the rest of this file follows.
+        id: resolve-pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "issue_comment" ]; then
+            number="$ISSUE_NUMBER"
+            base_ref=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json baseRefName --jq .baseRefName)
+            # refs/pull/<n>/head always exists for any PR, same-repo or
+            # fork, open or closed -- unlike a bare head SHA, it doesn't
+            # depend on actions/checkout's pull_request_target-specific
+            # fork-fetch handling, which issue_comment doesn't trigger.
+            checkout_ref="refs/pull/$number/head"
+          else
+            number="$EVENT_PR_NUMBER"
+            base_ref="$EVENT_BASE_REF"
+            checkout_ref="$EVENT_HEAD_SHA"
+          fi
+          {
+            echo "number=$number"
+            echo "base_ref=$base_ref"
+            echo "checkout_ref=$checkout_ref"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # pull_request_target defaults to checking out the base branch, not
+          # the PR head -- we still want to review the PR's actual changes.
+          ref: ${{ steps.resolve-pr.outputs.checkout_ref }}
+          # Required: under pull_request_target, checkout v7 refuses to check
+          # out fork PR head code unless this is set, because that code then
+          # runs in a context with the base repo's secrets ("pwn request").
+          # We opt in deliberately: this workflow reviews the fork's code, it
+          # does not build or execute it, and every path the Claude CLI would
+          # auto-read or auto-execute (.claude, .mcp.json, hooks, etc.), plus
+          # the nested-config sweep below, is neutralized before the CLI
+          # starts; CLAUDE.md is restored from the trusted base by
+          # claude-code-action itself. Only collaborators can trigger the job
+          # at all (the if: guard above and the action's own
+          # write-permission check); a manual "/claude-review" comment run is
+          # gated the same way, just checking the commenter's association
+          # instead of the PR author's.
+          allow-unsafe-pr-checkout: true
+          # This job never needs authenticated git push/pull after checkout.
+          # Doesn't fully close the .git/config exposure below on its own --
+          # the claude-code-action re-embeds its own token-bearing credential
+          # into .git/config regardless, in every mode -- but no reason to
+          # also let checkout write one first.
+          persist-credentials: false
+
+      - name: Sweep nested agent config planted by the PR
+        # The review prompt tells the agent to follow CLAUDE.md, which
+        # claude-code-action restores from the trusted base branch itself
+        # (it is in the action's own SENSITIVE_PATHS list), so no restore
+        # step is needed for it here. This repo has no AGENTS.md at the
+        # root -- if one is ever added, a restore step like the rhel-edge
+        # pilot's must be added back, since AGENTS.md is NOT in the
+        # action's SENSITIVE_PATHS. What neither covers is a fork PR
+        # planting instruction config in a subdirectory: Claude Code
+        # auto-reads AGENTS.md / CLAUDE.md / CLAUDE.local.md and loads a
+        # subdirectory .claude (rules/, skills/) on demand. The action's
+        # other SENSITIVE_PATHS (.mcp.json, .claude.json, .ripgreprc,
+        # .gitmodules, .husky) are read only from the repo root, which the
+        # action restores, so they're not swept here. -prune + `rm -rf`
+        # (not -delete) so a dir planted at one of these names (e.g.
+        # AGENTS.md/x) is removed too.
+        run: |
+          find . -mindepth 2 \( -iname 'AGENTS.md' -o -iname 'CLAUDE.md' -o -iname 'CLAUDE.local.md' -o -iname '.claude' \) -prune -exec rm -rf {} +
+
+      - name: Authenticate to Google Cloud
+        id: gcp-auth
+        # Direct WIF access: the GitHub repo's principalSet is granted
+        # Vertex AI access on the GCP project, so no secret and no service
+        # account are needed. For service-account impersonation instead, add
+        # a `service_account:` input. See claude-review-setup.md for what
+        # these variables are and where the real values live.
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          project_id: ${{ vars.ANTHROPIC_VERTEX_PROJECT_ID }}
+
+      - name: Move Vertex AI credentials out of the checkout
+        # google-github-actions/auth writes the WIF credentials file into
+        # $GITHUB_WORKSPACE by design (its own README says so). The review
+        # step below grants Read/Grep/Glob over that same checkout tree, so a
+        # PR with prompt-injected title/body/diff text could otherwise get
+        # the agent to read and leak this live GCP credential in a public
+        # comment. Read/Grep/Glob are scoped to ./** (the checkout) in
+        # --allowedTools, so moving this file to $RUNNER_TEMP -- outside that
+        # scope -- is a real boundary, not just discovery-avoidance. The
+        # `settings` deny rule below is a second, independent layer in case
+        # that scoping is ever loosened.
+        env:
+          CREDS_PATH: ${{ steps.gcp-auth.outputs.credentials_file_path }}
+        run: |
+          new_path="${RUNNER_TEMP}/$(basename "$CREDS_PATH")"
+          mv "$CREDS_PATH" "$new_path"
+          {
+            echo "GOOGLE_APPLICATION_CREDENTIALS=$new_path"
+            echo "GOOGLE_GHA_CREDS_PATH=$new_path"
+            echo "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$new_path"
+          } >> "$GITHUB_ENV"
+
+      - name: Record review metadata
+        id: review-date
+        # short_sha comes from the actual checkout, not event data, so it's
+        # correct for both trigger types (issue_comment resolves its
+        # checkout ref to refs/pull/<n>/head, not a known SHA, above).
+        run: |
+          {
+            echo "date=$(date -u +'%Y-%m-%d %H:%M UTC')"
+            echo "short_sha=$(git rev-parse --short=7 HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        with:
+          # No Claude GitHub App installed for this rollout; use the workflow's
+          # own GITHUB_TOKEN instead (granted pull-requests: write, above).
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          use_vertex: "true"
+          # Lets Claude look at this PR's own CI job logs/results (e.g. a
+          # failed Testing Farm run) rather than just the diff. Requires the
+          # matching actions: read job permission, above.
+          additional_permissions: |
+            actions: read
+          # Two things denied, each under all three tool names (Read/Grep/
+          # Glob) rather than just Read: a Read-keyed deny rule isn't
+          # reliably enough to also stop Grep/Glob on the same path (the
+          # enforcement check is reportedly on the directory a Grep/Glob
+          # call is invoked with, not on paths it might incidentally
+          # traverse into), so don't assume coverage carries over between
+          # tools.
+          # - gha-creds-*.json: second, independent layer alongside scoping
+          #   Read/Grep/Glob to ./** below -- deny rules outrank allow rules
+          #   regardless of specificity, so this still blocks the GCP
+          #   credential even if that scoping is ever loosened.
+          # - .git/**: the claude-code-action re-embeds the live
+          #   GITHUB_TOKEN into .git/config's remote URL after checkout, in
+          #   every mode, regardless of persist-credentials above. That file
+          #   sits inside ./**, so this is the actual boundary, not a
+          #   backup.
+          settings: |
+            {"permissions": {"deny": ["Read(//**/gha-creds-*.json)", "Read(./.git/**)", "Grep(./.git/**)", "Glob(./.git/**)"]}}
+          # The gh allowlist patterns below are pinned to exact flag forms so
+          # a prompt-injected PR can't append file-reading flags to a
+          # permitted prefix: `gh pr comment <n> -b *` (rather than `<n>:*`)
+          # keeps `--body-file` out, the comment-listing entries are exact
+          # forms with no trailing wildcard (which would allow appending
+          # `-X POST -F body=@<file>` to post an arbitrary file's contents),
+          # and the PATCH entry is pinned to the stdin form `-F body=@-` the
+          # prompt below uses. Residual, accepted: `-b "$(cat <file>)"`
+          # command substitution still textually matches a trailing
+          # wildcard, same class as the comment-ID wildcard on PATCH.
+          claude_args: |
+            --model ${{ vars.CLAUDE_REVIEW_MODEL }}
+            --allowedTools "Read(./**),Grep(./**),Glob(./**),mcp__github_inline_comment__create_inline_comment,mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log,Bash(gh pr comment ${{ steps.resolve-pr.outputs.number }} -b *),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh api repos/${{ github.repository }}/issues/${{ steps.resolve-pr.outputs.number }}/comments),Bash(gh api repos/${{ github.repository }}/issues/${{ steps.resolve-pr.outputs.number }}/comments?per_page=100),Bash(gh api -X PATCH repos/${{ github.repository }}/issues/comments/* -F body=@-)"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ steps.resolve-pr.outputs.number }}
+
+            Review this pull request. This is greenboot-rs: a Rust
+            implementation of greenboot health-check/rollback logic for
+            bootc-based systems (Fedora IoT, Silverblue, CoreOS). See
+            CLAUDE.md, which you should follow.
+
+            The repo is laid out as:
+            - src/ -- the Rust core (health-check runner, boot status
+              handling, GRUB rollback trigger, systemd handler, mount logic)
+            - usr/lib/greenboot/check/{required,wanted}.d/ -- bash health
+              check scripts (required.d failures trigger rollback, wanted.d
+              failures are advisory)
+            - usr/lib/systemd/system/ -- the systemd units and targets that
+              drive the boot-time flow
+            - etc/greenboot/greenboot.conf -- runtime configuration
+            - greenboot-rs.spec, Makefile -- RPM packaging (srpm/rpm,
+              vendored tarballs)
+            - tests/, tmt/, .fmf/ -- unit and integration tests
+
+            Focus on, in priority order (the rollback machinery is where
+            this codebase's bugs historically hide -- give it the most
+            scrutiny):
+            - Rollback correctness in src/lib/handler.rs and src/lib/grub.rs:
+              the boot_counter guard (RollbackMode::Normal only rolls back
+              once the counter reaches 0; RollbackMode::Forced bypasses it
+              on GRUB kernel fallback), disarming the fallback on a healthy
+              boot, grubenv parsing robustness (malformed values, missing
+              keys, stale state via grub2-editenv), and any error path or
+              loophole that could skip rollback entirely, trigger it
+              spuriously, or leave the system unbootable.
+            - Both deployment models: greenboot-rs must work on systems
+              managed by bootc and on systems managed by rpm-ostree
+              (classic OSTree); the code uses one tool with the other as
+              fallback. Check that any change behaves correctly in both
+              worlds -- status detection, rollback, and output parsing --
+              and does not silently work in only one of them.
+            - Architecture assumptions: there is no arch-conditional code --
+              look for implicit x86_64 assumptions that break on aarch64
+              (grub2-editenv env file location under EFI vs BIOS, boot
+              paths, GRUB behavior).
+            - /boot mount handling (src/lib/mount.rs): the autofs quirk
+              (last /boot entry in mountinfo wins) and remount-failure
+              fallthrough -- a wedged read-only /boot silently breaks
+              rollback.
+            - Rust correctness elsewhere: unwraps/expects on boot-critical
+              paths, error handling, systemd interaction.
+            - Bash health-check script correctness: quoting, error
+              handling, unset variables.
+            - systemd unit correctness: ordering (After=/Requires=/
+              Wants=), targets, and failure semantics of
+              greenboot-healthcheck.service and friends.
+            - RPM spec correctness: file lists, scriptlets, versioning.
+            - GitHub Actions workflow correctness and supply-chain hygiene
+              (unpinned actions, over-broad permissions, injectable
+              inputs).
+            - Real bugs, security issues, and anything secret accidentally
+              committed.
+
+            Tests must run on a disposable system; do not suggest running
+            the test suite against the reviewer's host.
+
+            If any CI checks on this PR have failed, look at the job logs and
+            explain what went wrong and why, rather than just noting the
+            failure.
+
+            Do not nitpick style already covered by rustfmt/clippy. Skip
+            generic praise.
+
+            For the top-level summary, don't rely on "edit the last comment"
+            -- the pointer comment below means the bot's own last comment is
+            usually that pointer, not the summary. Instead: list this PR's
+            comments with
+            `gh api repos/${{ github.repository }}/issues/${{ steps.resolve-pr.outputs.number }}/comments?per_page=100`,
+            find the one whose body starts with the header below, and update
+            it in place with
+            `gh api -X PATCH repos/${{ github.repository }}/issues/comments/<id> -F body=@-`
+            (pipe the new body in on stdin via a heredoc). If no such comment
+            exists yet, create one with
+            `gh pr comment ${{ steps.resolve-pr.outputs.number }} -b "<body>"`
+            instead. Stick to these exact command forms (e.g. `-b`, not
+            `--body` or `--body-file`): only these are allowlisted, and a
+            variation is silently denied rather than errored.
+
+            Use `mcp__github_inline_comment__create_inline_comment` (with
+            `confirmed: true`) for specific inline comments. Only post GitHub
+            comments; don't submit review text as plain chat messages.
+
+            After that, always post a second, separate, new one-line comment
+            pointing back at the summary, e.g. "🔄 New changes reviewed, see
+            the updated summary above." Use
+            `gh pr comment ${{ steps.resolve-pr.outputs.number }} -b "<text>"`
+            again for this; it prints the URL of the comment it just posted
+            on success, link to that URL. This gives a freshly-timestamped
+            signal distinct from the summary's own edit, since GitHub's
+            "edited" tooltip on a comment shows its original creation time,
+            not the time of the latest edit.
+
+            Start the top-level summary comment with this exact header (the
+            GitHub-rendered author will say github-actions[bot] since this
+            rollout doesn't use a GitHub App; the header is how to tell it
+            apart from other automated comments on the PR):
+
+            > 🤖 **Claude Review** (via [Claude Code Action](https://github.com/anthropics/claude-code-action))
+
+            End the comment with a line reading
+            `_Last reviewed: commit ${{ steps.review-date.outputs.short_sha }}
+            on ${{ steps.review-date.outputs.date }}_` so readers can tell
+            it's current without relying on GitHub's "edited" timestamp,
+            which shows the comment's original creation time rather than its
+            last edit.
