@@ -562,6 +562,8 @@ fn health_check() -> Result<()> {
                             log::warn!(
                                 "Boot counter exhausted but no rollback trigger set (neither greenboot_next_deployment_id nor greenboot_rollback_trigger) - manual intervention required"
                             );
+                            with_boot_rw(unset_boot_counter)
+                                .unwrap_or_else(|e| log::error!("cannot unset boot_counter: {e}"));
                             bail!("Manual intervention required - no rollback trigger");
                         }
 
