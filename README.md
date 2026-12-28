@@ -78,6 +78,7 @@ At the moment, it is possible to customize the following parameters via environm
 - **GREENBOOT_WATCHDOG_GRACE_PERIOD**: Number of hours after an upgrade that we consider the new deployment as culprit of reboot.
 
 ## How does it work
+- At the shutdown before an update is installed, `greenboot-set-rollback-trigger.service` sets `boot_counter` to `GREENBOOT_MAX_BOOT_ATTEMPTS` of the running deployment and `boot_success` to 0. GRUB counts `boot_counter` down at each boot and starts the previous deployment when it runs out, even if the new kernel never reaches the health checks. So an update has to pass its health checks within that many boots. One that never runs greenboot, or is reset that often before the checks finish, is rolled back too, unless something else sets `boot_success` to 1.
 - `greenboot-healthcheck.service` runs **before** systemd's [boot-complete.target](https://www.freedesktop.org/software/systemd/man/systemd.special.html#boot-complete.target). It launches `/usr/libexec/greenboot/greenboot health-check`, which runs the `required.d` and `wanted.d` scripts.
   - If any script in the `required.d` folder fails
     - This will cause scripts in `red.d` folder to run.

@@ -82,6 +82,38 @@ fn unset_boot_counter_at(grub_path: &str) -> Result<()> {
     unset_grub_var("boot_counter", grub_path)
 }
 
+/// Starts counting boots of the default deployment, replacing any leftover counter
+pub fn start_boot_count(max_boots: u16) -> Result<()> {
+    start_boot_count_at(max_boots, GRUB_PATH)
+}
+
+fn start_boot_count_at(max_boots: u16, grub_path: &str) -> Result<()> {
+    // At a counter of 0 GRUB would skip the default deployment.
+    set_grub_var("boot_counter", max_boots.max(1), grub_path)?;
+    set_boot_status_at(false, grub_path)
+}
+
+/// Marks the count as used up, so that GRUB boots the second entry
+pub fn exhaust_boot_count() -> Result<()> {
+    exhaust_boot_count_at(GRUB_PATH)
+}
+
+fn exhaust_boot_count_at(grub_path: &str) -> Result<()> {
+    set_grub_var("boot_counter", 0, grub_path)
+}
+
+/// Clears what was stored for an update: boot_counter, fallback and the deployment ID
+pub fn clear_update_vars() -> Result<()> {
+    clear_update_vars_at(GRUB_PATH)
+}
+
+fn clear_update_vars_at(grub_path: &str) -> Result<()> {
+    unset_boot_counter_at(grub_path)?;
+    unset_fallback_at(grub_path)?;
+    // Last, because the next boot recognizes an interrupted clearing by the ID.
+    unset_next_deployment_id_at(grub_path)
+}
+
 /// sets fallback=1 for GRUB-level kernel fallback protection
 pub fn set_fallback() -> Result<()> {
     set_fallback_at(GRUB_PATH)
@@ -262,9 +294,10 @@ fn get_grub_str_var(key: &str, grub_path: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        get_boot_counter_at, get_fallback_at, get_next_deployment_id_at, get_rollback_trigger_at,
-        set_boot_counter_at, set_fallback_at, set_next_deployment_id_at, unset_boot_counter_at,
-        unset_fallback_at, unset_next_deployment_id_at, unset_rollback_trigger_at,
+        clear_update_vars_at, exhaust_boot_count_at, get_boot_counter_at, get_fallback_at,
+        get_next_deployment_id_at, get_rollback_trigger_at, set_boot_counter_at, set_fallback_at,
+        set_next_deployment_id_at, start_boot_count_at, unset_boot_counter_at, unset_fallback_at,
+        unset_next_deployment_id_at, unset_rollback_trigger_at,
     };
     use anyhow::Context;
     use std::fs;
@@ -277,6 +310,77 @@ mod tests {
         let temp_grubenv = temp_dir.path().join("grubenv");
         fs::copy("testing_assets/grubenv", &temp_grubenv).unwrap();
         (temp_dir, temp_grubenv.to_str().unwrap().to_string())
+    }
+
+    fn editenv(grubenv: &str, args: &[&str]) -> Vec<String> {
+        let output = Command::new("grub2-editenv")
+            .arg(grubenv)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout.lines().map(str::to_string).collect()
+    }
+
+    fn assert_has(vars: &[String], line: &str) {
+        assert!(vars.iter().any(|var| var == line), "no {line} in {vars:?}");
+    }
+
+    #[test]
+    fn start_boot_count_replaces_leftovers() {
+        let (_temp_dir, grubenv) = setup_test_paths();
+        editenv(&grubenv, &["set", "boot_counter=0", "boot_success=1"]);
+        start_boot_count_at(3, &grubenv).unwrap();
+        let vars = editenv(&grubenv, &["list"]);
+        assert_has(&vars, "boot_counter=3");
+        assert_has(&vars, "boot_success=0");
+    }
+
+    #[test]
+    fn start_boot_count_allows_at_least_one_boot() {
+        let (_temp_dir, grubenv) = setup_test_paths();
+        editenv(&grubenv, &["set", "boot_counter=0", "boot_success=1"]);
+        start_boot_count_at(0, &grubenv).unwrap();
+        let vars = editenv(&grubenv, &["list"]);
+        assert_has(&vars, "boot_counter=1");
+        assert_has(&vars, "boot_success=0");
+    }
+
+    #[test]
+    fn exhaust_boot_count_zeroes_the_counter() {
+        let (_temp_dir, grubenv) = setup_test_paths();
+        editenv(&grubenv, &["set", "boot_counter=3"]);
+        exhaust_boot_count_at(&grubenv).unwrap();
+        assert_has(&editenv(&grubenv, &["list"]), "boot_counter=0");
+    }
+
+    #[test]
+    fn clear_update_vars_keeps_boot_success() {
+        let (_temp_dir, grubenv) = setup_test_paths();
+        editenv(
+            &grubenv,
+            &[
+                "set",
+                "boot_success=1",
+                "boot_counter=3",
+                "fallback=1",
+                "greenboot_next_deployment_id=sha256:abc123def456",
+            ],
+        );
+        clear_update_vars_at(&grubenv).unwrap();
+        let vars = editenv(&grubenv, &["list"]);
+        for key in [
+            "boot_counter=",
+            "fallback=",
+            "greenboot_next_deployment_id=",
+        ] {
+            assert!(
+                !vars.iter().any(|var| var.starts_with(key)),
+                "{key} in {vars:?}"
+            );
+        }
+        assert_has(&vars, "boot_success=1");
     }
 
     #[test]
