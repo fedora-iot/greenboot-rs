@@ -184,7 +184,7 @@
     - name: verify GRUB fallback disarmed after successful kernel boot
       block:
         - name: check healthcheck log at first upgraded boot for fallback disarm
-          command: journalctl -b -6 -u greenboot-healthcheck.service --no-pager
+          command: journalctl -b -5 -u greenboot-healthcheck.service --no-pager
           become: yes
           register: result_fallback_disarm
 
@@ -225,11 +225,11 @@
 
     # case: check greenboot-set-rollback-trigger ran when the upgrade was staged
     # After `bootc upgrade`, ostree-finalize-staged stops on reboot and ExecStop
-    # runs set-rollback-trigger. That lands in the pre-upgrade boot journal (-b -7).
+    # runs set-rollback-trigger. That lands in the pre-upgrade boot journal (-b -6).
     - name: check greenboot-set-rollback-trigger at first boot
       block:
         - name: greenboot rollback trigger should be found here
-          command: journalctl -b -7 -u greenboot-set-rollback-trigger.service
+          command: journalctl -b -6 -u greenboot-set-rollback-trigger.service
           become: yes
           register: result_greenboot_trigger_log
 
@@ -277,16 +277,16 @@
             failed_counter: "{{ failed_counter | int + 1 }}"
 
     # case: first boot of the upgraded (failing) image must not re-run the trigger
-    # There is no second staged update; the trigger was already set on -b -7 shutdown.
+    # There is no second staged update; the trigger was already set on -b -6 shutdown.
     - name: check greenboot-set-rollback-trigger at boot after upgrade
       block:
         - name: greenboot rollback trigger should not run on first upgraded boot
-          command: journalctl -b -6 -u greenboot-set-rollback-trigger.service
+          command: journalctl -b -5 -u greenboot-set-rollback-trigger.service
           become: yes
           register: result_greenboot_trigger_log
 
         - name: get healthcheck log from first upgraded boot
-          command: journalctl -b -6 -u greenboot-healthcheck.service --no-pager
+          command: journalctl -b -5 -u greenboot-healthcheck.service --no-pager
           become: yes
           register: result_healthcheck_upgrade_boot
 
@@ -466,7 +466,7 @@
 
         - assert:
             that:
-              - boot_time_log.stdout == '9'
+              - boot_time_log.stdout == '8'
             fail_msg: "boot times is not correct, please check configuration in /etc/greenboot/greenboot.conf"
             success_msg: "boot times is correct"
 

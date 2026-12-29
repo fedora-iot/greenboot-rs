@@ -4,10 +4,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use config::{Config, File, FileFormat};
 use greenboot::{
-    RollbackMode, get_boot_counter, get_fallback, get_next_deployment_id, get_rollback_trigger,
-    handle_motd, handle_reboot, handle_rollback, run_diagnostics, run_green, run_red,
-    set_boot_counter, set_boot_status, set_fallback, set_next_deployment_id, unset_boot_counter,
-    unset_fallback, unset_next_deployment_id, unset_rollback_trigger,
+    RollbackMode, clear_update_vars, exhaust_boot_count, get_boot_counter, get_fallback,
+    get_next_deployment_id, get_rollback_trigger, handle_motd, handle_reboot, handle_rollback,
+    run_diagnostics, run_green, run_red, set_boot_counter, set_boot_status, set_fallback,
+    set_next_deployment_id, start_boot_count, unset_boot_counter, unset_fallback,
+    unset_next_deployment_id, unset_rollback_trigger,
 };
 use greenboot::{
     detect_os_deployment, get_booted_deployment_id, get_staged_deployment_id, is_booted_default,
@@ -412,7 +413,7 @@ fn health_check() -> Result<()> {
     }
 
     let mut previous_rollback = false;
-    let mut state_unknown = false;
+    let mut keep_grub_vars = false;
 
     if !container_mode {
         let boot_state = detect_grub_fallback().unwrap_or_else(|| {
@@ -430,18 +431,29 @@ fn health_check() -> Result<()> {
                 log::info!(
                     "Making GRUB fallback permanent by rolling back to the currently booted deployment"
                 );
-                match handle_rollback(RollbackMode::Forced) {
+                // The rollback makes the broken deployment the second entry, which GRUB boots
+                // on a used-up counter. ostree flushes /boot before it switches the order, while
+                // a counter that is only cleared afterwards can still be on the disk after a reset.
+                match with_boot_rw(|| start_boot_count(config.max_reboot))
+                    .and_then(|()| handle_rollback(RollbackMode::Forced))
+                {
                     Ok(()) => {
                         log::info!("Rollback to previous deployment completed successfully");
-                        with_boot_rw(|| {
-                            unset_next_deployment_id()?;
-                            unset_fallback()
-                        })
-                        .unwrap_or_else(|e| {
+                        with_boot_rw(clear_update_vars).unwrap_or_else(|e| {
                             log::error!("Failed to clear grub vars after rollback: {e}")
                         });
                     }
-                    Err(e) => log::error!("Failed to make GRUB fallback permanent: {e}"),
+                    Err(e) => {
+                        log::error!("Failed to make GRUB fallback permanent: {e}");
+                        keep_grub_vars = true;
+                        // The rollback can fail after it switched the order. The broken deployment
+                        // is the second entry then, and a used-up counter would boot it for ever.
+                        if matches!(is_booted_default(), Ok(false)) {
+                            with_boot_rw(exhaust_boot_count).unwrap_or_else(|e| {
+                                log::error!("Failed to mark boot_counter as used up: {e}")
+                            });
+                        }
+                    }
                 }
             }
             BootState::PreviousRollback => {
@@ -466,16 +478,13 @@ fn health_check() -> Result<()> {
                 }
             }
             BootState::Unknown => {
-                state_unknown = true;
+                keep_grub_vars = true;
                 log::warn!("Boot state unknown; leaving grub vars for the next boot to re-check");
             }
             BootState::UnfinalizedUpdate => {
                 log::info!("Update was never finalized; clearing stale rollback trigger");
-                with_boot_rw(|| {
-                    unset_next_deployment_id()?;
-                    unset_fallback()
-                })
-                .unwrap_or_else(|e| log::error!("Failed to clear stale grub vars: {e}"));
+                with_boot_rw(clear_update_vars)
+                    .unwrap_or_else(|e| log::error!("Failed to clear stale grub vars: {e}"));
             }
         }
     }
@@ -500,8 +509,8 @@ fn health_check() -> Result<()> {
             )?)
             .unwrap_or_else(|e| log::error!("cannot set motd: {e}"));
 
-            if state_unknown {
-                log::warn!("Boot state unknown; not marking boot as successful");
+            if keep_grub_vars {
+                log::warn!("Keeping grub vars for the next boot; not marking boot as successful");
             } else if !container_mode {
                 with_boot_rw(|| set_boot_status(true))?;
                 // Unset rollback triggers on successful health check
@@ -651,7 +660,8 @@ fn main() -> Result<()> {
             log::info!("Setting rollback trigger for deployment: {deployment_id}");
             with_boot_rw(|| {
                 set_next_deployment_id(&deployment_id)?;
-                set_fallback()
+                set_fallback()?;
+                start_boot_count(GreenbootConfig::get_config().max_reboot)
             })?;
             log::info!("Rollback trigger set successfully.");
             Ok(())
